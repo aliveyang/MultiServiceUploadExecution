@@ -1,38 +1,40 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Multi-Service Deployer · 控制台</title>
-<link rel="icon" type="image/x-icon" href="favicon.ico">
-<link rel="stylesheet" href="css/base.css">
-<link rel="stylesheet" href="css/components.css">
-<link rel="stylesheet" href="css/views.css">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>EasyDeploy · 内网发布台</title>
+  <link rel="icon" type="image/x-icon" href="favicon.ico">
+  <link rel="stylesheet" href="css/tokens.css">
+  <link rel="stylesheet" href="css/layout.css">
+  <link rel="stylesheet" href="css/views.css">
 </head>
 <body>
+  <div id="prodBanner" class="prod-top-strip" hidden></div>
 
-<div class="shell">
-  <header class="topbar" id="topbar"></header>
-  <div class="topbar-sep"></div>
-  <div class="main">
-    <aside class="side" id="side"></aside>
-    <div class="side-sep" id="sideSep"></div>
-    <div class="col">
-      <div class="content" id="content"></div>
-      <div class="statusbar" id="statusbar"></div>
+  <div class="app-shell">
+    <header id="topbar" class="topbar"></header>
+    <div class="app-body">
+      <aside id="sidebar" class="sidebar"></aside>
+      <main id="content" class="content"></main>
     </div>
   </div>
-</div>
 
-<div class="backdrop" id="backdrop"></div>
-<aside class="drawer" id="drawer"></aside>
-<div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <div id="drawerBackdrop" class="backdrop" hidden></div>
+  <aside id="drawer" class="drawer" hidden></aside>
 
-<script src="js/core.js"></script>
-<script src="js/layout.js"></script>
-<script src="js/views.js"></script>
-<script src="js/actions.js"></script>
-<script src="js/bind.js"></script>
-<script src="js/app.js"></script>
+  <div id="modalBackdrop" class="backdrop" hidden></div>
+  <div id="modal" class="modal" role="dialog" aria-modal="true" hidden></div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="js/api.js"></script>
+  <script src="js/ui.js"></script>
+  <script src="js/view-tasks.js"></script>
+  <script src="js/view-deploy.js"></script>
+  <script src="js/view-servers.js"></script>
+  <script src="js/view-history.js"></script>
+  <script src="js/view-settings.js"></script>
+  <script src="js/app.js"></script>
 </body>
 </html>

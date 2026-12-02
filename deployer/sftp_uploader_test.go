@@ -1,32 +1,29 @@
 package deployer
 
 import (
+	"context"
 	"strings"
 	"testing"
 
-	"multi-service-deploy/config"
 	"multi-service-deploy/logger"
 )
 
 func TestShouldExclude(t *testing.T) {
 	patterns := []string{".git", "*.log", "node_modules", "temp*"}
-
 	cases := []struct {
 		name     string
 		expected bool
 	}{
 		{".git", true},
 		{"error.log", true},
-		{"app.LOG", false}, // filepath.Match on Linux is case-sensitive
+		{"app.LOG", false},
 		{"node_modules", true},
 		{"temp_dir", true},
 		{"main.go", false},
 		{"build.js", false},
 	}
-
 	for _, c := range cases {
-		result := shouldExclude(c.name, patterns)
-		if result != c.expected {
+		if result := shouldExclude(c.name, patterns); result != c.expected {
 			t.Errorf("shouldExclude(%q) = %v, expected %v", c.name, result, c.expected)
 		}
 	}
@@ -44,24 +41,41 @@ func TestFormatBytes(t *testing.T) {
 	}
 }
 
-func TestCleanRemoteDangerousPathRejected(t *testing.T) {
-	uploader := &SFTPUploader{
-		log: logger.NewServiceLogger("test-svc", 0),
-	}
-
-	// 测试当 localPath 存在但 remotePath 为危险目录时，Upload 能够拒绝
+func TestCleanAndBackupDangerousPathRejected(t *testing.T) {
+	uploader := &SFTPUploader{log: logger.NewServiceLogger("test-svc", 0)}
 	tmpDir := t.TempDir()
-	cfg := config.UploadConfig{
+
+	_, err := uploader.UploadStepContext(context.Background(), UploadStepOptions{
 		LocalPath:   tmpDir,
 		RemotePath:  "/etc",
 		CleanRemote: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "高危远端路径") {
+		t.Fatalf("expected dangerous path rejection for CleanRemote=/etc, got: %v", err)
 	}
 
-	_, err := uploader.Upload(cfg)
-	if err == nil {
-		t.Fatalf("expected error when cleanRemote is true on /etc, got nil")
+	_, err = uploader.UploadStepContext(context.Background(), UploadStepOptions{
+		LocalPath:    tmpDir,
+		RemotePath:   "../../root",
+		BackupRemote: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "高危远端路径") {
+		t.Fatalf("expected dangerous path rejection for BackupRemote=../../root, got: %v", err)
 	}
-	if !strings.Contains(err.Error(), "dangerous remote path") {
-		t.Errorf("expected dangerous path error, got: %v", err)
+}
+
+func TestSFTPUploadContextCancellation(t *testing.T) {
+	uploader := &SFTPUploader{log: logger.NewServiceLogger("test-svc", 0)}
+	tmpDir := t.TempDir()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := uploader.UploadStepContext(ctx, UploadStepOptions{
+		LocalPath:  tmpDir,
+		RemotePath: "/opt/app",
+	})
+	if err == nil || !strings.Contains(err.Error(), "canceled") {
+		t.Fatalf("expected canceled error, got %v", err)
 	}
 }

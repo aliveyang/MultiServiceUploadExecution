@@ -3,10 +3,12 @@ package web
 import (
 	"context"
 	"embed"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,18 +17,15 @@ import (
 	"time"
 
 	"multi-service-deploy/config"
+	"multi-service-deploy/deployer"
 	"multi-service-deploy/logger"
 )
 
-//go:embed static/*
+//go:embed static
 var staticFiles embed.FS
 
-// devStaticDir 开发模式（DEPLOY_DEV=1）下前端静态资源的磁盘目录（相对启动时工作目录）
 const devStaticDir = "web/static"
 
-// noCacheFileServer 开发模式下禁用静态资源缓存：磁盘文件每次改动后 mtime 更新，
-// 但无 Cache-Control 头时浏览器会按启发式策略直接复用内存缓存中的旧脚本，
-// 导致「改完刷新即生效」失效；显式 no-cache 强制每次刷新都向服务器重新验证。
 type noCacheFileServer struct{ inner http.Handler }
 
 func (s noCacheFileServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -34,173 +33,205 @@ func (s noCacheFileServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.inner.ServeHTTP(w, r)
 }
 
-// newStaticHandler 构建前端静态资源处理器：
-// 开发模式（DEPLOY_DEV=1）且磁盘目录存在时直读磁盘，前端改动刷新浏览器即生效、无需重新编译；
-// 目录缺失或未开启开发模式时回退到编译期内嵌资源，生产交付行为保持不变。
 func newStaticHandler(devDir string, devEnabled bool) (http.Handler, error) {
 	if devEnabled {
 		if st, err := os.Stat(devDir); err == nil && st.IsDir() {
-			logger.System("Dev mode enabled: serving static assets from disk (%s), page refresh picks up edits without rebuild.", devDir)
+			logger.System("开发模式已启用：前端静态资源直接读取磁盘 (%s)，刷新即生效", devDir)
 			return noCacheFileServer{http.FileServer(http.Dir(devDir))}, nil
 		}
-		logger.System("Dev mode requested but %s not found, falling back to embedded assets.", devDir)
 	}
 	subFS, err := fs.Sub(staticFiles, "static")
 	if err != nil {
-		return nil, fmt.Errorf("failed to load static files: %w", err)
+		return nil, fmt.Errorf("加载内嵌静态资源失败: %w", err)
 	}
 	return http.FileServer(http.FS(subFS)), nil
 }
 
-// Server Web 管理服务（仅负责装配：路由注册、生命周期与共享状态；
-// 具体业务 handler 按资源域拆分在各自文件中）
+// Server Web 控制台服务（装配路由、生命周期、防重入锁与当前运行态快照）
 type Server struct {
-	configPath       string
-	workspaceDir     string
-	currentWorkspace string
-	wsMu             sync.RWMutex
-	addr             string
-	isDeploying      atomic.Bool
-	deployMu         sync.Mutex
-	deployCancel     context.CancelFunc
+	workspaceDir string
+	currentEnv   string
+	envMu        sync.RWMutex
+	addr         string
+	isDeploying  atomic.Bool
+	deployMu     sync.Mutex
+	deployCancel context.CancelFunc
 
-	// history 批次历史收集与落盘（见 history.go）
-	history *historyStore
+	runMu       sync.RWMutex
+	currentRun  *deployer.RunRecord
+	currentLogs map[string][]deployer.StepLogPayload
 
-	// settings 运行时设置缓存（见 settings.go）
+	history    *historyStore
 	settingsMu sync.RWMutex
 	config.Settings
 }
 
-// NewServer 创建 Web 服务器
-func NewServer(addr, configPath string) *Server {
-	if configPath == "" {
-		configPath = "deploy.json"
-	}
-	wsDir := config.ResolveWorkspaceDir(configPath)
-	// 确保工作空间目录存在并自动平滑迁移/纳管已有配置到默认工作空间
-	_ = config.EnsureWorkspaceDir(wsDir, configPath)
+// NewServer 创建 Web 控制台服务，并自动确保环境目录与默认环境就绪
+func NewServer(addr, workspaceDir string) *Server {
+	wsDir := config.ResolveWorkspaceDir(workspaceDir)
+	_ = config.EnsureWorkspaceDir(wsDir)
 
 	s := &Server{
-		addr:             addr,
-		configPath:       configPath,
-		workspaceDir:     wsDir,
-		currentWorkspace: config.DefaultWorkspaceID,
+		addr:         addr,
+		workspaceDir: wsDir,
+		currentEnv:   config.DefaultEnvID,
+		currentLogs:  make(map[string][]deployer.StepLogPayload),
 	}
 	s.history = newHistoryStore(func() string { return s.workspaceDir })
 
-	// 加载运行时设置（读失败时使用零值+默认值兜底，不影响启动），
-	// 并恢复上次的活动工作空间（活跃空间持久化）
 	if st, err := config.LoadSettings(wsDir); err == nil && st != nil {
 		s.Settings = *st
-		if config.IsValidWorkspaceID(st.ActiveWorkspace) {
-			if _, statErr := os.Stat(filepath.Join(wsDir, st.ActiveWorkspace+".json")); statErr == nil {
-				s.currentWorkspace = st.ActiveWorkspace
+		if config.IsValidEnvID(st.ActiveEnv) {
+			if _, statErr := os.Stat(filepath.Join(wsDir, st.ActiveEnv+".json")); statErr == nil {
+				s.currentEnv = st.ActiveEnv
 			}
+		}
+	}
+	if _, err := os.Stat(filepath.Join(wsDir, s.currentEnv+".json")); err != nil {
+		if envs, lErr := config.ListEnvs(wsDir); lErr == nil && len(envs) > 0 {
+			s.currentEnv = envs[0].ID
 		}
 	}
 	return s
 }
 
-// getCurrentWorkspace 安全获取当前活动工作空间ID
-func (s *Server) getCurrentWorkspace() string {
-	s.wsMu.RLock()
-	defer s.wsMu.RUnlock()
-	if s.currentWorkspace == "" {
-		return config.DefaultWorkspaceID
+// SetCurrentEnv 设置当前活动环境 ID
+func (s *Server) SetCurrentEnv(envID string) {
+	s.envMu.Lock()
+	defer s.envMu.Unlock()
+	if config.IsValidEnvID(envID) {
+		s.currentEnv = envID
 	}
-	return s.currentWorkspace
 }
 
-// SetCurrentWorkspace 安全切换当前活动工作空间ID
-func (s *Server) SetCurrentWorkspace(ws string) {
-	s.setCurrentWorkspace(ws)
+func (s *Server) getCurrentEnv() string {
+	s.envMu.RLock()
+	defer s.envMu.RUnlock()
+	if s.currentEnv == "" {
+		return config.DefaultEnvID
+	}
+	return s.currentEnv
 }
 
-// setCurrentWorkspace 安全切换当前活动工作空间ID
-func (s *Server) setCurrentWorkspace(ws string) {
-	s.wsMu.Lock()
-	defer s.wsMu.Unlock()
-	s.currentWorkspace = ws
-}
-
-// resolveWorkspacePath 根据 HTTP 请求中的 Query/Header 或当前活动上下文解析目标工作空间路径与ID
-func (s *Server) resolveWorkspacePath(r *http.Request) (string, string) {
-	ws := ""
+func (s *Server) resolveEnvPath(r *http.Request) (string, string) {
+	envID := ""
 	if r != nil {
-		ws = strings.TrimSpace(r.URL.Query().Get("workspace"))
-		if ws == "" {
-			ws = strings.TrimSpace(r.Header.Get("X-Workspace-ID"))
+		envID = strings.TrimSpace(r.URL.Query().Get("env"))
+		if envID == "" {
+			envID = strings.TrimSpace(r.Header.Get("X-Env-ID"))
 		}
 	}
-	if ws == "" {
-		ws = s.getCurrentWorkspace()
+	if envID == "" || !config.IsValidEnvID(envID) {
+		envID = s.getCurrentEnv()
 	}
-	if !config.IsValidWorkspaceID(ws) {
-		ws = config.DefaultWorkspaceID
-	}
-
-	wsPath, err := config.GetWorkspacePath(s.workspaceDir, ws)
+	p, err := config.GetEnvPath(s.workspaceDir, envID)
 	if err != nil {
-		return s.configPath, ws
+		p, _ = config.GetEnvPath(s.workspaceDir, config.DefaultEnvID)
+		return p, config.DefaultEnvID
 	}
-	return wsPath, ws
+	return p, envID
 }
 
-// StartContext 启动 HTTP 服务器并注册路由，支持外部 Context 优雅关闭与部署任务联动中断
-func (s *Server) StartContext(ctx context.Context, autoOpen bool) error {
-	// 将全局日志事件连通到 SSE 广播与当前批次的日志归档
-	logger.OnLog = func(line string) {
-		hub.Broadcast(line)
-		s.history.teeLog(line)
+// checkLocalOrigin 校验 Origin / Referer 是否来自本地回环地址，防止跨站请求伪造 (CSRF)
+func checkLocalOrigin(r *http.Request) bool {
+	isLoopbackURL := func(raw string) bool {
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			return false
+		}
+		h := strings.ToLower(u.Hostname())
+		return h == "127.0.0.1" || h == "localhost" || h == "::1"
 	}
 
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		return isLoopbackURL(origin)
+	}
+	if referer := strings.TrimSpace(r.Header.Get("Referer")); referer != "" {
+		return isLoopbackURL(referer)
+	}
+	return true
+}
+
+func csrfMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost, http.MethodDelete, http.MethodPut, http.MethodPatch:
+			if !checkLocalOrigin(r) {
+				http.Error(w, "Forbidden: Cross-origin request rejected (CSRF protection)", http.StatusForbidden)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// Handler 装配路由与全局 CSRF 中间件
+func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
-	// 静态前端资源（DEPLOY_DEV=1 开发模式下直读磁盘 web/static，改完刷新即生效）
 	fileServer, err := newStaticHandler(devStaticDir, os.Getenv("DEPLOY_DEV") == "1")
-	if err != nil {
-		return err
+	if err == nil {
+		mux.Handle("/", fileServer)
 	}
-	mux.Handle("/", fileServer)
 
-	// API 路由（按资源域拆分在各 handler 文件中）
-	mux.HandleFunc("/api/workspaces", s.handleWorkspaces)
-	mux.HandleFunc("/api/workspaces/select", s.handleWorkspaceSelect)
-	mux.HandleFunc("/api/workspaces/create", s.handleWorkspaceCreate)
-	mux.HandleFunc("/api/config", s.handleConfig)
-	mux.HandleFunc("/api/deploy", s.handleDeploy)
-	mux.HandleFunc("/api/deploy/cancel", s.handleDeployCancel)
-	mux.HandleFunc("GET /api/deploy/history", s.handleDeployHistory)
-	mux.HandleFunc("GET /api/deploy/history/{id}", s.handleDeployHistoryDetail)
-	mux.HandleFunc("/api/server/test-connect", s.handleTestConnect)
-	mux.HandleFunc("/api/system/pick-path", s.handlePickPath)
+	// 环境与配置管理
+	mux.HandleFunc("GET /api/envs", s.handleListEnvs)
+	mux.HandleFunc("POST /api/envs", s.handleCreateEnv)
+	mux.HandleFunc("PUT /api/envs/{id}", s.handleUpdateEnvMeta)
+	mux.HandleFunc("DELETE /api/envs/{id}", s.handleDeleteEnv)
+	mux.HandleFunc("POST /api/envs/{id}/select", s.handleSelectEnv)
+
+	mux.HandleFunc("GET /api/env", s.handleGetEnv)
+	mux.HandleFunc("PUT /api/env", s.handleSaveEnv)
+	mux.HandleFunc("GET /api/env/export", s.handleExportEnv)
+	mux.HandleFunc("POST /api/env/import", s.handleImportEnv)
+
+	// 服务器测通与密钥库
+	mux.HandleFunc("POST /api/servers/test", s.handleTestServer)
 	mux.HandleFunc("/api/keys", s.handleKeys)
-	mux.HandleFunc("/api/settings", s.handleSettings)
-	mux.HandleFunc("/api/deploy/events", s.handleSSE)
 
+	// 本地项目智能扫描识别
+	mux.HandleFunc("POST /api/project/detect", s.handleProjectDetect)
+
+	// 发布执行、重试、中止与状态流
+	mux.HandleFunc("POST /api/deploy", s.handleDeploy)
+	mux.HandleFunc("POST /api/deploy/retry", s.handleDeployRetry)
+	mux.HandleFunc("POST /api/deploy/cancel", s.handleDeployCancel)
+	mux.HandleFunc("GET /api/deploy/current", s.handleDeployCurrent)
+	mux.HandleFunc("GET /api/deploy/events", s.handleSSE)
+
+	// 发布历史与设置、系统对话框
+	mux.HandleFunc("GET /api/history", s.handleHistoryList)
+	mux.HandleFunc("GET /api/history/{id}", s.handleHistoryDetail)
+	mux.HandleFunc("POST /api/system/pick-path", s.handlePickPath)
+	mux.HandleFunc("/api/settings", s.handleSettings)
+
+	return csrfMiddleware(mux)
+}
+
+// StartContext 启动 HTTP 服务，支持外部 Context 优雅停机
+func (s *Server) StartContext(ctx context.Context, autoOpen bool) error {
+	logger.OnLog = func(line string) {
+		hub.Broadcast(line)
+	}
+
+	handler := s.Handler()
 	listener, err := net.Listen("tcp", s.addr)
 	if err != nil {
-		return fmt.Errorf("failed to listen on %s: %w", s.addr, err)
+		return fmt.Errorf("监听地址 %s 失败: %w", s.addr, err)
 	}
 
 	actualAddr := listener.Addr().String()
-	url := fmt.Sprintf("http://localhost:%d", listener.Addr().(*net.TCPAddr).Port)
-	logger.Success("Web UI is running at %s (bound to %s)", url, actualAddr)
-	logger.System("Open your browser to configure services and deploy visually.")
+	accessURL := fmt.Sprintf("http://localhost:%d", listener.Addr().(*net.TCPAddr).Port)
+	logger.Success("发布台已在本地启动: %s (监听 %s)", accessURL, actualAddr)
 
 	if autoOpen {
-		go openBrowser(url)
+		go openBrowser(accessURL)
 	}
 
-	httpSrv := &http.Server{
-		Handler: mux,
-	}
-
-	// 监听 Context 取消实现优雅停机
+	httpSrv := &http.Server{Handler: handler}
 	go func() {
 		<-ctx.Done()
-		// 中止可能正在进行的后台部署任务
 		s.deployMu.Lock()
 		if s.deployCancel != nil {
 			s.deployCancel()
@@ -217,4 +248,14 @@ func (s *Server) StartContext(ctx context.Context, autoOpen bool) error {
 		return nil
 	}
 	return err
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
 }

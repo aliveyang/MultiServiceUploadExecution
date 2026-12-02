@@ -39,13 +39,14 @@ type Logger struct {
 
 var defaultLogger = &Logger{out: os.Stdout}
 
-// write 在锁内输出一行日志并触发回调
+// write 在锁内输出一行日志并在锁外触发回调（防递归死锁与锁竞争扩散）
 func (l *Logger) write(formatted string) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	fmt.Fprintln(l.out, formatted)
-	if OnLog != nil {
-		OnLog(formatted)
+	cb := OnLog
+	l.mu.Unlock()
+	if cb != nil {
+		cb(formatted)
 	}
 }
 

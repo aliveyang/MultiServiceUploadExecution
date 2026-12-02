@@ -1,130 +1,77 @@
 package config
 
 import (
-	"path/filepath"
 	"testing"
 )
 
-// TestResolveWorkspaceDir 验证工作空间根目录解析不产生 workspaces/workspaces 嵌套
-func TestResolveWorkspaceDir(t *testing.T) {
-	cases := map[string]string{
-		"deploy.json":             "workspaces",
-		"conf/deploy.yaml":        filepath.Join("conf", "workspaces"),
-		"workspaces/default.json": "workspaces",
-		"workspaces/prod.yaml":    "workspaces",
-	}
-	for in, want := range cases {
-		if got := ResolveWorkspaceDir(in); got != want {
-			t.Errorf("ResolveWorkspaceDir(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
+func TestWorkspaceLifecycleAndSettings(t *testing.T) {
+	wsDir := t.TempDir()
 
-func TestIsValidWorkspaceID(t *testing.T) {
-	validIDs := []string{
-		"default",
-		"prod",
-		"dev-01",
-		"staging_test",
-		"集群A",
-	}
-	for _, id := range validIDs {
-		if !IsValidWorkspaceID(id) {
-			t.Errorf("expected %q to be valid workspace id", id)
-		}
-	}
-
-	invalidIDs := []string{
-		"",
-		" ",
-		"../hack",
-		"a/b",
-		`a\b`,
-		"workspace:1",
-		"workspace*test",
-		"space in name",
-	}
-	for _, id := range invalidIDs {
-		if IsValidWorkspaceID(id) {
-			t.Errorf("expected %q to be invalid workspace id", id)
-		}
-	}
-}
-
-func TestWorkspaceLifecycleAndMigration(t *testing.T) {
-	tmpDir := t.TempDir()
-	wsDir := filepath.Join(tmpDir, "workspaces")
-	oldConfigFile := filepath.Join(tmpDir, "old_deploy.json")
-
-	// 1. 创建一份模拟的旧配置文件
-	oldCfg := ExampleConfig()
-	oldCfg.Services[0].Name = "migrated-legacy-service"
-	if err := SaveWorkspaceConfig(tmpDir, "old_deploy", oldCfg); err != nil {
-		t.Fatalf("failed to prepare old config: %v", err)
-	}
-
-	// 2. EnsureWorkspaceDir 并自动纳管旧配置至 default 空间
-	if err := EnsureWorkspaceDir(wsDir, oldConfigFile); err != nil {
+	if err := EnsureWorkspaceDir(wsDir); err != nil {
 		t.Fatalf("EnsureWorkspaceDir failed: %v", err)
 	}
 
-	// 3. 验证 default 空间是否包含旧配置中的服务
-	defaultPath, err := GetWorkspacePath(wsDir, DefaultWorkspaceID)
+	envs, err := ListEnvs(wsDir)
 	if err != nil {
-		t.Fatalf("GetWorkspacePath failed: %v", err)
+		t.Fatalf("ListEnvs failed: %v", err)
 	}
-	loadedCfg, err := LoadRawConfig(defaultPath)
+	if len(envs) != 1 || envs[0].ID != DefaultEnvID {
+		t.Fatalf("expected 1 default env, got %+v", envs)
+	}
+
+	if IsValidEnvID("settings") || IsValidEnvID("../prod") || IsValidEnvID("") {
+		t.Fatal("expected reserved or traversal env IDs to be rejected")
+	}
+	if !IsValidEnvID("prod-01") || !IsValidEnvID("dev_local") {
+		t.Fatal("expected valid env IDs to pass")
+	}
+
+	// 给 default 添加服务器和任务后克隆
+	defPath, _ := GetEnvPath(wsDir, DefaultEnvID)
+	defCfg, _ := LoadRawEnvConfig(defPath)
+	defCfg.Servers = []ServerConfig{{ID: "s1", Name: "测试机", Host: "10.0.0.2", Username: "root", Password: "abc"}}
+	defCfg.Tasks = []TaskConfig{{ID: "t1", Name: "ifrs9-app", ServerIDs: []string{"s1"}, Steps: []StepConfig{{ID: "st1", Type: StepLocalCmd, Command: "echo ok"}}}}
+	if err := SaveEnvConfig(defPath, defCfg); err != nil {
+		t.Fatalf("SaveEnvConfig failed: %v", err)
+	}
+
+	// 克隆且清空服务器列表
+	prodCfg, err := CreateEnv(wsDir, "prod", "生产环境", EnvLevelProd, DefaultEnvID, true)
 	if err != nil {
-		t.Fatalf("failed to load migrated default config: %v", err)
+		t.Fatalf("CreateEnv clone failed: %v", err)
 	}
-	if len(loadedCfg.Services) == 0 || loadedCfg.Services[0].Name != "migrated-legacy-service" {
-		t.Errorf("expected migrated service name 'migrated-legacy-service', got %+v", loadedCfg.Services)
+	if prodCfg.Meta.Level != EnvLevelProd || len(prodCfg.Servers) != 0 || len(prodCfg.Tasks) != 1 || len(prodCfg.Tasks[0].ServerIDs) != 0 {
+		t.Fatalf("unexpected cloned prod env: %+v", prodCfg)
 	}
 
-	// 4. ListWorkspaces 检查
-	list, err := ListWorkspaces(wsDir)
+	// 删除 default 后仅剩 prod，再删 prod 应被禁止
+	if err := DeleteEnv(wsDir, DefaultEnvID); err != nil {
+		t.Fatalf("DeleteEnv default failed: %v", err)
+	}
+	if err := DeleteEnv(wsDir, "prod"); err == nil {
+		t.Fatal("expected deleting last env to be rejected")
+	}
+
+	// Settings 读写与校验
+	autoOpen := false
+	st := &Settings{
+		MaxWorkers:      8,
+		ListenAddr:      "127.0.0.1:9090",
+		AutoOpenBrowser: &autoOpen,
+		ActiveEnv:       "prod",
+		Theme:           "dark",
+	}
+	if err := SaveSettings(wsDir, st); err != nil {
+		t.Fatalf("SaveSettings failed: %v", err)
+	}
+	loaded, err := LoadSettings(wsDir)
 	if err != nil {
-		t.Fatalf("ListWorkspaces failed: %v", err)
+		t.Fatalf("LoadSettings failed: %v", err)
 	}
-	if len(list) != 1 || list[0].ID != DefaultWorkspaceID || !list[0].IsDefault {
-		t.Fatalf("unexpected workspace list: %+v", list)
+	if loaded.MaxWorkers != 8 || loaded.ActiveEnv != "prod" || loaded.Theme != "dark" || *loaded.AutoOpenBrowser {
+		t.Fatalf("unexpected loaded settings: %+v", loaded)
 	}
-
-	// 5. CreateWorkspace 创建新工作区
-	prodInfo, err := CreateWorkspace(wsDir, "prod", "生产环境", loadedCfg)
-	if err != nil {
-		t.Fatalf("CreateWorkspace failed: %v", err)
-	}
-	if prodInfo.ID != "prod" || prodInfo.IsDefault {
-		t.Errorf("unexpected prod info: %+v", prodInfo)
-	}
-
-	// 重复创建应报错
-	if _, err := CreateWorkspace(wsDir, "prod", "生产环境", nil); err == nil {
-		t.Errorf("expected error when creating duplicate workspace")
-	}
-
-	// 6. 再次 ListWorkspaces，验证排序：default 必须在第 0 位
-	list2, err := ListWorkspaces(wsDir)
-	if err != nil {
-		t.Fatalf("ListWorkspaces 2 failed: %v", err)
-	}
-	if len(list2) != 2 || list2[0].ID != DefaultWorkspaceID {
-		t.Errorf("expected default at index 0, got %+v", list2)
-	}
-
-	// 7. DeleteWorkspace：禁止删除 default
-	if err := DeleteWorkspace(wsDir, DefaultWorkspaceID); err == nil {
-		t.Errorf("expected error when deleting default workspace, but got nil")
-	}
-
-	// 删除 prod 工作区
-	if err := DeleteWorkspace(wsDir, "prod"); err != nil {
-		t.Fatalf("DeleteWorkspace prod failed: %v", err)
-	}
-
-	// 再次删除不存在的工作区应报错
-	if err := DeleteWorkspace(wsDir, "prod"); err == nil {
-		t.Errorf("expected error when deleting non-existent workspace")
+	if err := (&Settings{MaxWorkers: 300}).Validate(); err == nil {
+		t.Fatal("expected invalid maxWorkers=300 to fail")
 	}
 }

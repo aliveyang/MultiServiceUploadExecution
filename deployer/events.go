@@ -1,0 +1,125 @@
+package deployer
+
+import "time"
+
+// 结构化运行事件类型（用于实时树、进度条、隔离日志与历史归档）
+const (
+	EventRunStarted   = "run_started"
+	EventNodeStarted  = "node_started"
+	EventStepStarted  = "step_started"
+	EventStepProgress = "step_progress"
+	EventStepLog      = "step_log"
+	EventStepFinished = "step_finished"
+	EventNodeFinished = "node_finished"
+	EventRunFinished  = "run_finished"
+)
+
+// 执行状态常量
+const (
+	StatusPending  = "pending"
+	StatusRunning  = "running"
+	StatusOK       = "ok"
+	StatusSuccess  = "success"
+	StatusFailed   = "failed"
+	StatusCanceled = "canceled"
+	StatusSkipped  = "skipped"
+)
+
+// RunEvent 调度引擎发出的单条结构化事件
+type RunEvent struct {
+	Type    string `json:"type"`
+	Payload any    `json:"payload"`
+}
+
+// StepRecord 节点内单步执行记录
+type StepRecord struct {
+	StepID     string `json:"stepId"`
+	Name       string `json:"name"`
+	Type       string `json:"type"`
+	Status     string `json:"status"`
+	DurationMs int64  `json:"durationMs,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// NodeRecord 执行单元记录（一个任务的本地一次执行，或任务在某台服务器上的执行）
+type NodeRecord struct {
+	NodeKey      string       `json:"nodeKey"`
+	TaskID       string       `json:"taskId"`
+	TaskName     string       `json:"taskName"`
+	ServerID     string       `json:"serverId,omitempty"`
+	ServerName   string       `json:"serverName,omitempty"`
+	ServerHost   string       `json:"serverHost,omitempty"`
+	StageIndex   int          `json:"stageIndex"`
+	IsLocalOnce  bool         `json:"isLocalOnce,omitempty"`
+	Status       string       `json:"status"`
+	DurationMs   int64        `json:"durationMs,omitempty"`
+	FailedStepID string       `json:"failedStepId,omitempty"`
+	Error        string       `json:"error,omitempty"`
+	Steps        []StepRecord `json:"steps"`
+}
+
+// RunRecord 单次发布的完整结构化记录（用于实时观测与历史回看）
+type RunRecord struct {
+	ID           string       `json:"id"`
+	EnvID        string       `json:"envId"`
+	EnvName      string       `json:"envName"`
+	Status       string       `json:"status"`
+	Start        time.Time    `json:"start"`
+	End          time.Time    `json:"end,omitempty"`
+	DurationMs   int64        `json:"durationMs,omitempty"`
+	TotalNodes   int          `json:"totalNodes"`
+	SuccessNodes int          `json:"successNodes"`
+	FailedNodes  int          `json:"failedNodes"`
+	Nodes        []NodeRecord `json:"nodes"`
+}
+
+// NodeStartedPayload 节点开始事件载荷
+type NodeStartedPayload struct {
+	NodeKey string `json:"nodeKey"`
+}
+
+// StepStartedPayload 步骤开始事件载荷
+type StepStartedPayload struct {
+	NodeKey string `json:"nodeKey"`
+	StepID  string `json:"stepId"`
+	Type    string `json:"type"`
+	Name    string `json:"name"`
+}
+
+// StepProgressPayload 上传步骤字节流实时进度载荷
+type StepProgressPayload struct {
+	NodeKey     string  `json:"nodeKey"`
+	StepID      string  `json:"stepId"`
+	Transferred int64   `json:"transferred"`
+	Total       int64   `json:"total"`
+	Percent     float64 `json:"percent"`
+	SpeedBps    float64 `json:"speedBps"`
+	CurrentFile string  `json:"currentFile,omitempty"`
+}
+
+// StepLogPayload 隔离到具体节点与步骤的单行输出载荷
+type StepLogPayload struct {
+	NodeKey string `json:"nodeKey"`
+	StepID  string `json:"stepId"`
+	Time    string `json:"time"`
+	Level   string `json:"level"` // info | ok | warn | error
+	Text    string `json:"text"`
+}
+
+// StepFinishedPayload 步骤结束事件载荷
+type StepFinishedPayload struct {
+	NodeKey    string `json:"nodeKey"`
+	StepID     string `json:"stepId"`
+	Status     string `json:"status"`
+	DurationMs int64  `json:"durationMs"`
+	Error      string `json:"error,omitempty"`
+}
+
+// NodeFinishedPayload 节点结束事件载荷
+type NodeFinishedPayload struct {
+	NodeKey      string `json:"nodeKey"`
+	Status       string `json:"status"`
+	DurationMs   int64  `json:"durationMs"`
+	FailedStepID string `json:"failedStepId,omitempty"`
+	Error        string `json:"error,omitempty"`
+}

@@ -1,7 +1,6 @@
 package config
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,193 +11,148 @@ import (
 )
 
 const (
-	// DefaultWorkspaceID 默认工作空间唯一标识符
-	DefaultWorkspaceID = "default"
-	// DefaultWorkspaceDir 默认工作空间存放目录
+	// DefaultEnvID 默认环境标识
+	DefaultEnvID = "default"
+	// DefaultWorkspaceDir 环境配置存储目录
 	DefaultWorkspaceDir = "workspaces"
 )
 
 var (
-	// workspaceIDPattern 校验工作空间ID合法性：只允许字母、数字、下划线、短横线及中文，1-64位，防御路径穿透
-	workspaceIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_\-\x{4e00}-\x{9fa5}]{1,64}$`)
+	// envIDPattern 仅允许字母数字开头，含字母、数字、短横线、下划线，长度 1~48，防止路径穿透
+	envIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$`)
 
-	// reservedWorkspaceIDs 运行时保留的工作空间ID（与工作空间根目录下的运行时文件同名，禁止占用）
-	reservedWorkspaceIDs = map[string]bool{
-		"settings": true, // settings.json 运行时设置
+	// reservedEnvIDs 保留文件名，禁止作为环境 ID
+	reservedEnvIDs = map[string]bool{
+		"settings": true,
 	}
 )
 
-// WorkspaceInfo 工作空间元数据
-type WorkspaceInfo struct {
-	ID        string `json:"id"`        // 工作空间ID（唯一标识）
-	Name      string `json:"name"`      // 显示名称
-	Path      string `json:"path"`      // 物理配置文件路径
-	IsDefault bool   `json:"isDefault"` // 是否为默认空间
-	UpdatedAt int64  `json:"updatedAt"` // 最近更新时间戳（毫秒）
+// EnvSummary 环境摘要信息（用于环境列表展示）
+type EnvSummary struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Level       string `json:"level"` // dev | test | prod
+	Description string `json:"description,omitempty"`
+	ServerCount int    `json:"serverCount"`
+	TaskCount   int    `json:"taskCount"`
+	UpdatedAt   int64  `json:"updatedAt"`
+	IsDefault   bool   `json:"isDefault"`
 }
 
-// IsValidWorkspaceID 校验工作空间标识是否合法安全。
-// workspaceIDPattern 仅允许字母/数字/下划线/短横线/中文（1-64 位），
-// 已覆盖路径穿透与特殊字符防御，无需额外黑名单。
-func IsValidWorkspaceID(id string) bool {
+// IsValidEnvID 校验环境 ID 是否合法安全
+func IsValidEnvID(id string) bool {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return false
 	}
-	if reservedWorkspaceIDs[strings.ToLower(id)] {
+	if reservedEnvIDs[strings.ToLower(id)] {
 		return false
 	}
-	return workspaceIDPattern.MatchString(id)
+	return envIDPattern.MatchString(id)
 }
 
-// EnsureWorkspaceDir 确保工作空间目录存在，若无 default 空间则自动检测旧配置文件进行平滑迁移
-func EnsureWorkspaceDir(workspaceDir, fallbackConfigPath string) error {
-	if strings.TrimSpace(workspaceDir) == "" {
-		workspaceDir = DefaultWorkspaceDir
-	}
-
-	if err := os.MkdirAll(workspaceDir, 0755); err != nil {
-		return fmt.Errorf("failed to create workspace dir %q: %w", workspaceDir, err)
-	}
-
-	defaultPath := filepath.Join(workspaceDir, DefaultWorkspaceID+".json")
-	if _, err := os.Stat(defaultPath); err == nil {
-		// 已存在 default 工作空间
-		return nil
-	}
-
-	// 检查是否存在可平滑纳管的旧版配置
-	var initConfig *DeployConfig
-	candidates := []string{}
-	if fallbackConfigPath != "" {
-		candidates = append(candidates, fallbackConfigPath)
-	}
-	candidates = append(candidates, "deploy.json", "deploy.yaml", "deploy.yml")
-
-	for _, cand := range candidates {
-		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
-			if cfg, err := LoadRawConfig(cand); err == nil && cfg != nil && len(cfg.Services) > 0 {
-				initConfig = cfg
-				break
-			}
-		}
-	}
-
-	// 若未检测到任何旧有配置文件，暂不预写 default.json，待首次保存或通过 Web UI 配置时写入
-	if initConfig == nil {
-		return nil
-	}
-
-	data, err := json.MarshalIndent(initConfig, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to marshal default workspace config: %w", err)
-	}
-
-	if err := os.WriteFile(defaultPath, data, 0644); err != nil {
-		return fmt.Errorf("failed to initialize default workspace config: %w", err)
-	}
-
-	return nil
-}
-
-// ResolveWorkspaceDir 根据配置文件路径解析工作空间根目录（配置文件所在目录下的 workspaces/）。
-// 若配置文件本就位于工作空间根目录（如自动探测到的 workspaces/<空间>.json），直接返回该目录，避免嵌套出 workspaces/workspaces。
-func ResolveWorkspaceDir(configPath string) string {
-	baseDir := filepath.Dir(configPath)
-	if baseDir == "." || baseDir == "" {
+// ResolveWorkspaceDir 解析工作空间目录路径
+func ResolveWorkspaceDir(dir string) string {
+	d := strings.TrimSpace(dir)
+	if d == "" {
 		return DefaultWorkspaceDir
 	}
-	if strings.EqualFold(filepath.Base(baseDir), DefaultWorkspaceDir) {
-		return baseDir
-	}
-	return filepath.Join(baseDir, DefaultWorkspaceDir)
+	return d
 }
 
-// GetWorkspacePath 获取指定工作空间配置文件的绝对/相对安全路径
-func GetWorkspacePath(workspaceDir, id string) (string, error) {
-	if strings.TrimSpace(workspaceDir) == "" {
-		workspaceDir = DefaultWorkspaceDir
-	}
+// GetEnvPath 获取指定环境配置文件的安全路径
+func GetEnvPath(wsDir, id string) (string, error) {
+	wsDir = ResolveWorkspaceDir(wsDir)
 	id = strings.TrimSpace(id)
 	if id == "" {
-		id = DefaultWorkspaceID
+		id = DefaultEnvID
 	}
-	if !IsValidWorkspaceID(id) {
-		return "", fmt.Errorf("invalid workspace id %q (only letters, numbers, hyphen, underscore allowed)", id)
+	if !IsValidEnvID(id) {
+		return "", fmt.Errorf("非法的环境标识 %q（仅允许字母开头，含字母、数字、短横线或下划线）", id)
 	}
-
-	// 优先匹配已有的扩展名
-	for _, ext := range []string{".json", ".yaml", ".yml"} {
-		p := filepath.Join(workspaceDir, id+ext)
-		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
-			return p, nil
-		}
-	}
-
-	// 默认返回 .json
-	return filepath.Join(workspaceDir, id+".json"), nil
+	return filepath.Join(wsDir, id+".json"), nil
 }
 
-// ListWorkspaces 列出指定目录下所有工作空间信息，保证 default 永远位于首位
-func ListWorkspaces(workspaceDir string) ([]WorkspaceInfo, error) {
-	if strings.TrimSpace(workspaceDir) == "" {
-		workspaceDir = DefaultWorkspaceDir
+// EnsureWorkspaceDir 确保环境目录存在；若目录下无任何环境文件，自动创建默认测试环境 default.json
+func EnsureWorkspaceDir(wsDir string) error {
+	wsDir = ResolveWorkspaceDir(wsDir)
+	if err := os.MkdirAll(wsDir, 0755); err != nil {
+		return fmt.Errorf("创建环境目录 %q 失败: %w", wsDir, err)
 	}
 
-	entries, err := os.ReadDir(workspaceDir)
+	envs, err := ListEnvs(wsDir)
+	if err != nil {
+		return err
+	}
+	if len(envs) > 0 {
+		return nil
+	}
+
+	defaultPath := filepath.Join(wsDir, DefaultEnvID+".json")
+	cfg := DefaultEnvConfig(DefaultEnvID, "测试环境", EnvLevelTest)
+	return SaveEnvConfig(defaultPath, cfg)
+}
+
+// ListEnvs 列出工作空间目录下全部环境摘要，default 置顶，其余按 ID 字母序
+func ListEnvs(wsDir string) ([]EnvSummary, error) {
+	wsDir = ResolveWorkspaceDir(wsDir)
+	entries, err := os.ReadDir(wsDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return []WorkspaceInfo{}, nil
+			return []EnvSummary{}, nil
 		}
-		return nil, fmt.Errorf("failed to read workspace dir: %w", err)
+		return nil, fmt.Errorf("读取环境目录失败: %w", err)
 	}
 
-	var list []WorkspaceInfo
-	seen := make(map[string]bool)
-
+	list := make([]EnvSummary, 0)
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
 		name := entry.Name()
-		// 运行时设置文件不是工作空间
-		if strings.EqualFold(name, SettingsFileName) {
+		if strings.HasPrefix(name, ".") || strings.EqualFold(name, SettingsFileName) {
 			continue
 		}
-		ext := strings.ToLower(filepath.Ext(name))
-		if ext != ".json" && ext != ".yaml" && ext != ".yml" {
+		if strings.ToLower(filepath.Ext(name)) != ".json" {
 			continue
 		}
-
 		id := strings.TrimSuffix(name, filepath.Ext(name))
-		if seen[id] || !IsValidWorkspaceID(id) {
+		if !IsValidEnvID(id) {
 			continue
 		}
-		seen[id] = true
 
-		filePath := filepath.Join(workspaceDir, name)
-		var updatedAt int64
-		if fi, err := entry.Info(); err == nil {
-			updatedAt = fi.ModTime().UnixMilli()
+		p := filepath.Join(wsDir, name)
+		cfg, loadErr := LoadRawEnvConfig(p)
+		var summary EnvSummary
+		if loadErr == nil && cfg != nil {
+			summary = EnvSummary{
+				ID:          id,
+				Name:        cfg.Meta.Name,
+				Level:       cfg.Meta.Level,
+				Description: cfg.Meta.Description,
+				ServerCount: len(cfg.Servers),
+				TaskCount:   len(cfg.Tasks),
+				UpdatedAt:   cfg.Meta.UpdatedAt,
+				IsDefault:   id == DefaultEnvID,
+			}
 		} else {
-			updatedAt = time.Now().UnixMilli()
+			var mod int64
+			if fi, err := entry.Info(); err == nil {
+				mod = fi.ModTime().UnixMilli()
+			} else {
+				mod = time.Now().UnixMilli()
+			}
+			summary = EnvSummary{
+				ID:        id,
+				Name:      id,
+				Level:     EnvLevelTest,
+				UpdatedAt: mod,
+				IsDefault: id == DefaultEnvID,
+			}
 		}
-
-		dispName := id
-		if id == DefaultWorkspaceID {
-			dispName = "默认工作区 (Default)"
-		}
-
-		list = append(list, WorkspaceInfo{
-			ID:        id,
-			Name:      dispName,
-			Path:      filePath,
-			IsDefault: id == DefaultWorkspaceID,
-			UpdatedAt: updatedAt,
-		})
+		list = append(list, summary)
 	}
 
-	// 排序：默认空间在最前，其余按 ID 字母序
 	sort.Slice(list, func(i, j int) bool {
 		if list[i].IsDefault {
 			return true
@@ -208,116 +162,88 @@ func ListWorkspaces(workspaceDir string) ([]WorkspaceInfo, error) {
 		}
 		return strings.ToLower(list[i].ID) < strings.ToLower(list[j].ID)
 	})
-
 	return list, nil
 }
 
-// CreateWorkspace 创建新的工作空间
-func CreateWorkspace(workspaceDir, id, name string, baseConfig *DeployConfig) (WorkspaceInfo, error) {
-	if strings.TrimSpace(workspaceDir) == "" {
-		workspaceDir = DefaultWorkspaceDir
-	}
+// CreateEnv 创建或从已有环境克隆一个新环境（支持可选清空服务器以便快速切换目标机器）
+func CreateEnv(wsDir, id, name, level, cloneFromID string, clearServers bool) (*EnvConfig, error) {
+	wsDir = ResolveWorkspaceDir(wsDir)
 	id = strings.TrimSpace(id)
-	if !IsValidWorkspaceID(id) {
-		return WorkspaceInfo{}, fmt.Errorf("invalid workspace id %q", id)
+	if !IsValidEnvID(id) {
+		return nil, fmt.Errorf("非法的环境标识 %q（仅允许字母数字开头，含字母、数字、短横线、下划线）", id)
 	}
 
-	targetPath := filepath.Join(workspaceDir, id+".json")
-	for _, ext := range []string{".json", ".yaml", ".yml"} {
-		p := filepath.Join(workspaceDir, id+ext)
-		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
-			return WorkspaceInfo{}, fmt.Errorf("workspace %q already exists at %s", id, p)
-		}
-	}
-
-	if err := os.MkdirAll(workspaceDir, 0755); err != nil {
-		return WorkspaceInfo{}, fmt.Errorf("failed to create workspace dir: %w", err)
-	}
-
-	cfg := baseConfig
-	if cfg == nil {
-		cfg = ExampleConfig()
-	}
-
-	data, err := json.MarshalIndent(cfg, "", "  ")
+	targetPath, err := GetEnvPath(wsDir, id)
 	if err != nil {
-		return WorkspaceInfo{}, fmt.Errorf("failed to serialize workspace config: %w", err)
+		return nil, err
+	}
+	if _, err := os.Stat(targetPath); err == nil {
+		return nil, fmt.Errorf("环境 %q 已存在", id)
 	}
 
-	if err := os.WriteFile(targetPath, data, 0644); err != nil {
-		return WorkspaceInfo{}, fmt.Errorf("failed to write workspace file: %w", err)
-	}
-
-	dispName := strings.TrimSpace(name)
-	if dispName == "" {
-		dispName = id
-	}
-
-	return WorkspaceInfo{
-		ID:        id,
-		Name:      dispName,
-		Path:      targetPath,
-		IsDefault: id == DefaultWorkspaceID,
-		UpdatedAt: time.Now().UnixMilli(),
-	}, nil
-}
-
-// DeleteWorkspace 删除指定工作空间（默认工作空间禁止删除）
-func DeleteWorkspace(workspaceDir, id string) error {
-	if strings.TrimSpace(workspaceDir) == "" {
-		workspaceDir = DefaultWorkspaceDir
-	}
-	id = strings.TrimSpace(id)
-	if id == DefaultWorkspaceID {
-		return fmt.Errorf("default workspace %q cannot be deleted", DefaultWorkspaceID)
-	}
-	if !IsValidWorkspaceID(id) {
-		return fmt.Errorf("invalid workspace id %q", id)
-	}
-
-	deleted := false
-	for _, ext := range []string{".json", ".yaml", ".yml"} {
-		p := filepath.Join(workspaceDir, id+ext)
-		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
-			if err := os.Remove(p); err != nil {
-				return fmt.Errorf("failed to remove workspace file %s: %w", p, err)
-			}
-			deleted = true
+	var cfg *EnvConfig
+	if fromID := strings.TrimSpace(cloneFromID); fromID != "" {
+		fromPath, err := GetEnvPath(wsDir, fromID)
+		if err != nil {
+			return nil, fmt.Errorf("源环境标识无效: %w", err)
 		}
+		src, err := LoadRawEnvConfig(fromPath)
+		if err != nil {
+			return nil, fmt.Errorf("读取源环境 %q 失败: %w", fromID, err)
+		}
+		cp, err := cloneEnvConfig(src)
+		if err != nil {
+			return nil, err
+		}
+		cfg = cp
+		if clearServers {
+			cfg.Servers = []ServerConfig{}
+			for i := range cfg.Tasks {
+				cfg.Tasks[i].ServerIDs = []string{}
+			}
+		}
+		if strings.TrimSpace(name) != "" {
+			cfg.Meta.Name = strings.TrimSpace(name)
+		} else {
+			cfg.Meta.Name = id
+		}
+		if isValidEnvLevel(level) {
+			cfg.Meta.Level = strings.ToLower(strings.TrimSpace(level))
+		}
+	} else {
+		cfg = DefaultEnvConfig(id, name, level)
 	}
 
-	if !deleted {
-		return fmt.Errorf("workspace %q not found", id)
+	if err := SaveEnvConfig(targetPath, cfg); err != nil {
+		return nil, err
 	}
-	return nil
+	return cfg, nil
 }
 
-// SaveWorkspaceConfig 安全保存指定工作空间配置
-func SaveWorkspaceConfig(workspaceDir, id string, cfg *DeployConfig) error {
-	path, err := GetWorkspacePath(workspaceDir, id)
+// DeleteEnv 删除指定环境（禁止删除最后一个环境，保护用户不陷入无环境状态）
+func DeleteEnv(wsDir, id string) error {
+	wsDir = ResolveWorkspaceDir(wsDir)
+	p, err := GetEnvPath(wsDir, id)
 	if err != nil {
 		return err
 	}
-
-	if err := ValidateAndNormalize(cfg); err != nil {
-		return fmt.Errorf("validation error: %w", err)
-	}
-
-	data, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal error: %w", err)
-	}
-
-	if err := os.WriteFile(path, data, 0644); err != nil {
-		return fmt.Errorf("failed to write workspace file: %w", err)
-	}
-
-	// 如果保存的是 default 工作空间，且根目录存在旧版 deploy.json，同步更新根目录 deploy.json 以保障双向兼容
-	if id == DefaultWorkspaceID {
-		if fi, err := os.Stat("deploy.json"); err == nil && !fi.IsDir() {
-			_ = os.WriteFile("deploy.json", data, 0644)
+	if _, err := os.Stat(p); err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("环境 %q 不存在", id)
 		}
+		return err
 	}
 
+	envs, err := ListEnvs(wsDir)
+	if err != nil {
+		return err
+	}
+	if len(envs) <= 1 {
+		return fmt.Errorf("至少需保留一个环境，不能删除最后一个环境")
+	}
+
+	if err := os.Remove(p); err != nil {
+		return fmt.Errorf("删除环境文件失败: %w", err)
+	}
 	return nil
 }

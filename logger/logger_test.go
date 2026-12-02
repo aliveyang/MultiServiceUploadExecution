@@ -42,3 +42,21 @@ func TestServiceLoggerThreadSafety(t *testing.T) {
 		t.Fatalf("expected output to contain service names")
 	}
 }
+
+func TestLoggerRecursiveNoDeadlock(t *testing.T) {
+	prev := OnLog
+	count := 0
+	OnLog = func(line string) {
+		count++
+		if count == 1 {
+			// 在 OnLog 内部递归调用 logger，锁外回调机制保证不会引发自死锁
+			System("recursive log from inside OnLog")
+		}
+	}
+	t.Cleanup(func() { OnLog = prev })
+
+	System("initial log trigger")
+	if count < 2 {
+		t.Errorf("expected at least 2 logs captured, got %d", count)
+	}
+}

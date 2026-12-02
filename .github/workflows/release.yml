@@ -80,10 +80,9 @@ jobs:
             
             CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath \
               -ldflags="-s -w -X 'main.Version=${TAG}'" \
-              -o "${BUILD_TMP}/${BIN_NAME}" main.go
+              -o "${BUILD_TMP}/${BIN_NAME}" .
               
-            # 复制配置文件和说明文档
-            cp deploy.json "${BUILD_TMP}/"
+            # 复制说明文档
             cp README.md "${BUILD_TMP}/"
             
             if [ "${GOOS}" = "windows" ]; then

@@ -10,85 +10,91 @@ import (
 	"strings"
 )
 
-// SettingsFileName 运行时设置文件名（存放于工作空间根目录，全局生效）
+// SettingsFileName 运行时设置文件名（存放于工作空间根目录）
 const SettingsFileName = "settings.json"
 
-// 运行时设置默认值（与 CLI 启动参数默认值保持一致）
+// 运行时设置默认值
 const (
 	DefaultMaxWorkers = 10
 	DefaultListenAddr = "127.0.0.1:8080"
+	DefaultTheme      = "light"
 )
 
-// Settings 控制台运行时设置（settings.json）。
-// 注意红线：监听地址默认值恒为本地回环 127.0.0.1:8080，修改仅落盘、需重启进程生效。
+// Settings 控制台运行时设置（settings.json）
+// 安全红线：监听地址默认值恒为本地回环 127.0.0.1:8080，修改仅落盘、需重启进程生效
 type Settings struct {
-	MaxWorkers      int    `json:"maxWorkers,omitempty"`      // 默认最大并发度（Worker Pool 容量，部署请求未指定时生效）
-	ListenAddr      string `json:"listenAddr,omitempty"`      // Web 控制台监听地址（需重启生效）
-	AutoOpenBrowser *bool  `json:"autoOpen,omitempty"`        // 启动时自动打开浏览器
-	ActiveWorkspace string `json:"activeWorkspace,omitempty"` // 活动工作空间 ID（重启后恢复，空表示 default）
+	MaxWorkers      int    `json:"maxWorkers,omitempty"`
+	ListenAddr      string `json:"listenAddr,omitempty"`
+	AutoOpenBrowser *bool  `json:"autoOpen,omitempty"`
+	ActiveEnv       string `json:"activeEnv,omitempty"`
+	Theme           string `json:"theme,omitempty"` // light | dark
 }
 
-// SettingsPath 解析 settings.json 的存放路径
-func SettingsPath(workspaceDir string) string {
-	if strings.TrimSpace(workspaceDir) == "" {
-		workspaceDir = DefaultWorkspaceDir
-	}
-	return filepath.Join(workspaceDir, SettingsFileName)
+// SettingsPath 解析 settings.json 路径
+func SettingsPath(wsDir string) string {
+	wsDir = ResolveWorkspaceDir(wsDir)
+	return filepath.Join(wsDir, SettingsFileName)
 }
 
-// LoadSettings 读取运行时设置；文件不存在或字段缺省时返回带默认值的配置（err 仅在解析失败时非 nil）
-func LoadSettings(workspaceDir string) (*Settings, error) {
+// LoadSettings 读取运行时设置；文件不存在或字段缺省时返回带默认值的配置
+func LoadSettings(wsDir string) (*Settings, error) {
 	st := &Settings{
-		MaxWorkers:      DefaultMaxWorkers,
-		ListenAddr:      "",
-		AutoOpenBrowser: nil,
+		MaxWorkers: DefaultMaxWorkers,
+		Theme:      DefaultTheme,
 	}
 
-	data, err := os.ReadFile(SettingsPath(workspaceDir))
+	data, err := os.ReadFile(SettingsPath(wsDir))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return st, nil
 		}
-		return st, fmt.Errorf("failed to read settings file: %w", err)
+		return st, fmt.Errorf("读取设置文件失败: %w", err)
 	}
 
 	var loaded Settings
 	if err := json.Unmarshal(data, &loaded); err != nil {
-		return st, fmt.Errorf("failed to parse settings file: %w", err)
+		return st, fmt.Errorf("解析设置文件失败: %w", err)
 	}
 
 	if loaded.MaxWorkers > 0 {
 		st.MaxWorkers = loaded.MaxWorkers
 	}
-	if strings.TrimSpace(loaded.ListenAddr) != "" {
-		st.ListenAddr = strings.TrimSpace(loaded.ListenAddr)
+	if addr := strings.TrimSpace(loaded.ListenAddr); addr != "" {
+		st.ListenAddr = addr
 	}
 	if loaded.AutoOpenBrowser != nil {
 		st.AutoOpenBrowser = loaded.AutoOpenBrowser
 	}
-	if IsValidWorkspaceID(strings.TrimSpace(loaded.ActiveWorkspace)) {
-		st.ActiveWorkspace = strings.TrimSpace(loaded.ActiveWorkspace)
+	if envID := strings.TrimSpace(loaded.ActiveEnv); IsValidEnvID(envID) {
+		st.ActiveEnv = envID
+	}
+	if t := strings.ToLower(strings.TrimSpace(loaded.Theme)); t == "light" || t == "dark" {
+		st.Theme = t
 	}
 	return st, nil
 }
 
 // SaveSettings 校验并保存运行时设置到 settings.json
-func SaveSettings(workspaceDir string, st *Settings) error {
+func SaveSettings(wsDir string, st *Settings) error {
 	if st == nil {
-		return fmt.Errorf("settings must not be nil")
+		return fmt.Errorf("设置对象不能为空")
 	}
 	if err := st.Validate(); err != nil {
 		return err
 	}
 
-	data, err := json.MarshalIndent(st, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to marshal settings: %w", err)
+	wsDir = ResolveWorkspaceDir(wsDir)
+	if err := os.MkdirAll(wsDir, 0755); err != nil {
+		return fmt.Errorf("创建设置目录失败: %w", err)
 	}
 
-	path := SettingsPath(workspaceDir)
-	if err := os.WriteFile(path, data, 0644); err != nil {
-		return fmt.Errorf("failed to write settings file: %w", err)
+	data, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return fmt.Errorf("序列化设置失败: %w", err)
+	}
+
+	if err := os.WriteFile(SettingsPath(wsDir), data, 0644); err != nil {
+		return fmt.Errorf("写入设置文件失败: %w", err)
 	}
 	return nil
 }
@@ -96,17 +102,20 @@ func SaveSettings(workspaceDir string, st *Settings) error {
 // Validate 校验设置字段合法性
 func (st *Settings) Validate() error {
 	if st.MaxWorkers < 0 || st.MaxWorkers > 200 {
-		return fmt.Errorf("maxWorkers must be between 1 and 200, got %d", st.MaxWorkers)
+		return fmt.Errorf("maxWorkers 必须介于 0 到 200 之间（0 表示默认 10），当前为 %d", st.MaxWorkers)
 	}
 	if addr := strings.TrimSpace(st.ListenAddr); addr != "" {
 		_, portStr, err := net.SplitHostPort(addr)
 		if err != nil {
-			return fmt.Errorf("listenAddr must be in host:port format, got %q", st.ListenAddr)
+			return fmt.Errorf("listenAddr 必须符合 host:port 格式，当前为 %q", st.ListenAddr)
 		}
 		port, err := strconv.Atoi(portStr)
 		if err != nil || port <= 0 || port > 65535 {
-			return fmt.Errorf("listenAddr port is invalid, got %q", portStr)
+			return fmt.Errorf("listenAddr 端口号非法，当前为 %q", portStr)
 		}
+	}
+	if t := strings.TrimSpace(st.Theme); t != "" && t != "light" && t != "dark" {
+		return fmt.Errorf("theme 仅支持 light 或 dark，当前为 %q", st.Theme)
 	}
 	return nil
 }

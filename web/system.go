@@ -10,9 +10,9 @@ import (
 	"time"
 )
 
-// handlePickPath 唤起操作系统原生的文件/文件夹选择框，获取宿主机真实绝对路径
+// handlePickPath 唤起操作系统原生的文件/文件夹选择框（仅允许 POST，受全局 CSRF 同源中间件保护）
 func (s *Server) handlePickPath(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
