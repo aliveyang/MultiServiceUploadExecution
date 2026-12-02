@@ -7,7 +7,6 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
-	"time"
 )
 
 // handlePickPath 唤起操作系统原生的文件/文件夹选择框（仅允许 POST，受全局 CSRF 同源中间件保护）
@@ -56,6 +55,7 @@ func pickNativeSystemPath(mode string) (string, error) {
 			psScript = `Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '请选择要部署上传的本地目录 (文件夹)'; $d.ShowNewFolderButton = $true; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::Write($d.SelectedPath) }`
 		}
 		cmd := exec.Command("powershell", "-NoProfile", "-STA", "-Command", psScript)
+		hideCmdWindow(cmd)
 		out, err := cmd.Output()
 		if err != nil {
 			return "", fmt.Errorf("failed to open Windows file dialog: %w", err)
@@ -91,19 +91,4 @@ func pickNativeSystemPath(mode string) (string, error) {
 		}
 		return "", fmt.Errorf("native file dialog requires 'zenity' or desktop environment on Linux: %w", err)
 	}
-}
-
-// openBrowser 跨平台自动打开浏览器
-func openBrowser(url string) {
-	time.Sleep(300 * time.Millisecond)
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.Command("cmd", "/c", "start", url)
-	case "darwin":
-		cmd = exec.Command("open", url)
-	default:
-		cmd = exec.Command("xdg-open", url)
-	}
-	_ = cmd.Start()
 }

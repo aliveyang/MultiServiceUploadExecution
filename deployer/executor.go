@@ -89,6 +89,7 @@ func runSingleLocalLine(ctx context.Context, line, workDir string, extraEnv []st
 	} else {
 		cmd = exec.CommandContext(ctx, "sh", "-c", line)
 	}
+	configureLocalCmd(cmd)
 	if workDir != "" {
 		cmd.Dir = workDir
 	}

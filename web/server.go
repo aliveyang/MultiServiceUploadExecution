@@ -200,17 +200,70 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/deploy/current", s.handleDeployCurrent)
 	mux.HandleFunc("GET /api/deploy/events", s.handleSSE)
 
-	// 发布历史与设置、系统对话框
+	// 发布历史与设置、系统对话框、健康探针
 	mux.HandleFunc("GET /api/history", s.handleHistoryList)
 	mux.HandleFunc("GET /api/history/{id}", s.handleHistoryDetail)
 	mux.HandleFunc("POST /api/system/pick-path", s.handlePickPath)
 	mux.HandleFunc("/api/settings", s.handleSettings)
+	mux.HandleFunc("GET /api/ping", s.handlePing)
 
 	return csrfMiddleware(mux)
 }
 
+func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{
+		"app":    "easydeploy",
+		"status": "ok",
+	})
+}
+
+// FaviconICO 返回内嵌的桌面/托盘图标字节数据
+func FaviconICO() []byte {
+	data, err := staticFiles.ReadFile("static/favicon.ico")
+	if err != nil {
+		return nil
+	}
+	return data
+}
+
+// ProbeExistingInstance 探测指定地址是否已有运行中的 EasyDeploy 实例；若命中则返回可访问 URL
+func ProbeExistingInstance(addr string) (string, bool) {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil || port == "" {
+		return "", false
+	}
+	switch host {
+	case "", "0.0.0.0", "::", "[::]":
+		host = "127.0.0.1"
+	}
+
+	probeURL := fmt.Sprintf("http://%s/api/ping", net.JoinHostPort(host, port))
+	client := &http.Client{Timeout: 500 * time.Millisecond}
+	resp, err := client.Get(probeURL)
+	if err != nil {
+		return "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", false
+	}
+
+	var payload struct {
+		App string `json:"app"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil || payload.App != "easydeploy" {
+		return "", false
+	}
+	return fmt.Sprintf("http://localhost:%s", port), true
+}
+
 // StartContext 启动 HTTP 服务，支持外部 Context 优雅停机
 func (s *Server) StartContext(ctx context.Context, autoOpen bool) error {
+	return s.StartContextWithReady(ctx, autoOpen, nil)
+}
+
+// StartContextWithReady 启动 HTTP 服务，监听就绪后回调 onReady，支持外部 Context 优雅停机
+func (s *Server) StartContextWithReady(ctx context.Context, autoOpen bool, onReady func(accessURL string)) error {
 	logger.OnLog = func(line string) {
 		hub.Broadcast(line)
 	}
@@ -225,13 +278,30 @@ func (s *Server) StartContext(ctx context.Context, autoOpen bool) error {
 	accessURL := fmt.Sprintf("http://localhost:%d", listener.Addr().(*net.TCPAddr).Port)
 	logger.Success("发布台已在本地启动: %s (监听 %s)", accessURL, actualAddr)
 
+	if onReady != nil {
+		onReady(accessURL)
+	}
+
 	if autoOpen {
-		go openBrowser(accessURL)
+		go func() {
+			select {
+			case <-time.After(150 * time.Millisecond):
+				OpenBrowser(accessURL)
+			case <-ctx.Done():
+			}
+		}()
 	}
 
 	httpSrv := &http.Server{Handler: handler}
+	stopMonitor := make(chan struct{})
+	shutdownDone := make(chan struct{})
 	go func() {
-		<-ctx.Done()
+		defer close(shutdownDone)
+		select {
+		case <-ctx.Done():
+		case <-stopMonitor:
+			return
+		}
 		s.deployMu.Lock()
 		if s.deployCancel != nil {
 			s.deployCancel()
@@ -244,6 +314,8 @@ func (s *Server) StartContext(ctx context.Context, autoOpen bool) error {
 	}()
 
 	err = httpSrv.Serve(listener)
+	close(stopMonitor)
+	<-shutdownDone
 	if err == http.ErrServerClosed {
 		return nil
 	}

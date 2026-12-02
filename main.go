@@ -12,6 +12,7 @@ import (
 	"multi-service-deploy/config"
 	"multi-service-deploy/deployer"
 	"multi-service-deploy/logger"
+	"multi-service-deploy/tray"
 	"multi-service-deploy/web"
 )
 
@@ -26,14 +27,18 @@ func main() {
 	if len(args) > 0 {
 		switch strings.ToLower(strings.TrimSpace(args[0])) {
 		case "version", "-v", "--version":
+			tray.AttachParentConsoleForCLI()
 			fmt.Printf("EasyDeploy 内网多服务发布台 v%s (CGO_ENABLED=0)\n", strings.TrimPrefix(Version, "v"))
 			return
 		case "help", "-h", "--help":
+			tray.AttachParentConsoleForCLI()
 			printUsage()
 			return
 		case "run":
+			tray.AttachParentConsoleForCLI()
 			os.Exit(runCLI(ctx, args[1:]))
 		case "list":
+			tray.AttachParentConsoleForCLI()
 			os.Exit(listCLI(args[1:]))
 		case "web":
 			os.Exit(startWeb(ctx, args[1:]))
@@ -47,7 +52,7 @@ func main() {
 func printUsage() {
 	fmt.Printf("EasyDeploy 内网多服务发布台 v%s\n\n", strings.TrimPrefix(Version, "v"))
 	fmt.Println("用法:")
-	fmt.Println("  deploy                       双击或直接运行：启动 Web 发布控制台 (默认 127.0.0.1:8080)")
+	fmt.Println("  deploy                       双击或直接运行：在系统托盘后台启动并打开控制台 (默认 127.0.0.1:8080)")
 	fmt.Println("  deploy web [options]         启动 Web 发布控制台")
 	fmt.Println("  deploy run [options] [tasks] 命令行无头发布（适合脚本与 CI）")
 	fmt.Println("  deploy list [-e env]         查看当前环境、服务器与任务清单")
@@ -58,6 +63,7 @@ func printUsage() {
 	fmt.Println("  -j <n>       最大并发数（默认 10，0 表示默认 10）")
 	fmt.Println("  -addr <addr> Web 监听地址（默认 127.0.0.1:8080）")
 	fmt.Println("  -d <dir>     工作空间目录（默认 workspaces）")
+	fmt.Println("  -no-tray     禁用系统托盘模式，仅在前台控制台运行")
 }
 
 func startWeb(ctx context.Context, args []string) int {
@@ -67,12 +73,14 @@ func startWeb(ctx context.Context, args []string) int {
 		envID   string
 		wsDir   string
 		webFlag bool
+		noTray  bool
 	)
 	fs.StringVar(&webAddr, "addr", config.DefaultListenAddr, "Web 控制台监听地址")
 	fs.StringVar(&envID, "e", "", "初始选中的环境 ID")
 	fs.StringVar(&envID, "w", "", "初始选中的环境 ID（兼容别名）")
 	fs.StringVar(&wsDir, "d", config.DefaultWorkspaceDir, "环境数据目录")
 	fs.BoolVar(&webFlag, "web", false, "启动 Web 控制台（默认即开启）")
+	fs.BoolVar(&noTray, "no-tray", false, "禁用系统托盘模式（仅前台运行）")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -94,8 +102,63 @@ func startWeb(ctx context.Context, args []string) int {
 	if envID != "" && config.IsValidEnvID(envID) {
 		srv.SetCurrentEnv(envID)
 	}
-	if err := srv.StartContext(ctx, autoOpen); err != nil {
-		logger.Error("启动 Web 控制台失败: %v", err)
+
+	useTray := tray.Available() && !noTray && os.Getenv("DEPLOY_NO_TRAY") != "1"
+	if !useTray {
+		tray.AttachParentConsoleForCLI()
+		if err := srv.StartContext(ctx, autoOpen); err != nil {
+			logger.Error("启动 Web 控制台失败: %v", err)
+			return 1
+		}
+		return 0
+	}
+
+	tray.HideStandaloneConsole()
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+
+	readyCh := make(chan string, 1)
+	srvErrCh := make(chan error, 1)
+	go func() {
+		srvErrCh <- srv.StartContextWithReady(runCtx, autoOpen, func(accessURL string) {
+			readyCh <- accessURL
+		})
+	}()
+
+	var accessURL string
+	select {
+	case accessURL = <-readyCh:
+	case err := <-srvErrCh:
+		if existingURL, ok := web.ProbeExistingInstance(webAddr); ok {
+			web.OpenBrowser(existingURL)
+			return 0
+		}
+		if err != nil {
+			logger.Error("启动 Web 控制台失败: %v", err)
+			tray.ShowError("EasyDeploy 启动失败", err.Error())
+			return 1
+		}
+		return 0
+	}
+
+	trayErr := tray.Run(runCtx, tray.Options{
+		Tooltip: fmt.Sprintf("EasyDeploy 发布台 (%s)", accessURL),
+		URL:     accessURL,
+		IconICO: web.FaviconICO(),
+		OnOpen:  func() { web.OpenBrowser(accessURL) },
+		OnQuit:  runCancel,
+	})
+	runCancel()
+
+	srvErr := <-srvErrCh
+	if trayErr != nil {
+		logger.Error("系统托盘运行异常: %v", trayErr)
+		tray.ShowError("EasyDeploy 托盘异常", trayErr.Error())
+		return 1
+	}
+	if srvErr != nil {
+		logger.Error("Web 控制台运行异常: %v", srvErr)
 		return 1
 	}
 	return 0

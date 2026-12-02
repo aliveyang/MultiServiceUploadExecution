@@ -77,9 +77,13 @@ jobs:
             mkdir -p "${BUILD_TMP}"
             
             BIN_NAME="deploy${EXT}"
+            LDFLAGS="-s -w -X 'main.Version=${TAG}'"
+            if [ "${GOOS}" = "windows" ]; then
+              LDFLAGS="${LDFLAGS} -H=windowsgui"
+            fi
             
             CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath \
-              -ldflags="-s -w -X 'main.Version=${TAG}'" \
+              -ldflags="${LDFLAGS}" \
               -o "${BUILD_TMP}/${BIN_NAME}" .
               
             # 复制说明文档

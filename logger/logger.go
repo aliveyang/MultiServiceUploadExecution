@@ -39,6 +39,16 @@ type Logger struct {
 
 var defaultLogger = &Logger{out: os.Stdout}
 
+// SetOutput 动态更新全局日志输出目标（用于 GUI 子系统下重新绑定附加的控制台输出）
+func SetOutput(w io.Writer) {
+	if w == nil {
+		return
+	}
+	defaultLogger.mu.Lock()
+	defaultLogger.out = w
+	defaultLogger.mu.Unlock()
+}
+
 // write 在锁内输出一行日志并在锁外触发回调（防递归死锁与锁竞争扩散）
 func (l *Logger) write(formatted string) {
 	l.mu.Lock()

@@ -338,3 +338,38 @@ func TestDeployConcurrencyHistoryNoDeadlockAndSSEHeaders(t *testing.T) {
 		t.Fatalf("expected SSE connected line, got %q", sseRR.Body.String())
 	}
 }
+
+func TestPingFaviconAndProbeExistingInstance(t *testing.T) {
+	_, h := newTestServer(t)
+
+	rr := doJSONReq(t, h, http.MethodGet, "/api/ping", nil, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/ping failed: %d", rr.Code)
+	}
+	var pingResp map[string]string
+	if err := json.Unmarshal(rr.Body.Bytes(), &pingResp); err != nil {
+		t.Fatalf("decode /api/ping failed: %v", err)
+	}
+	if pingResp["app"] != "easydeploy" || pingResp["status"] != "ok" {
+		t.Fatalf("unexpected /api/ping payload: %+v", pingResp)
+	}
+
+	if ico := FaviconICO(); len(ico) == 0 {
+		t.Fatal("FaviconICO() returned empty bytes")
+	}
+
+	ts := httptest.NewServer(h)
+	addr := ts.Listener.Addr().String()
+	url, ok := ProbeExistingInstance(addr)
+	if !ok || !strings.HasPrefix(url, "http://localhost:") {
+		t.Fatalf("expected ProbeExistingInstance(%s) to succeed, got ok=%v url=%q", addr, ok, url)
+	}
+	ts.Close()
+
+	if _, ok := ProbeExistingInstance(addr); ok {
+		t.Fatalf("expected ProbeExistingInstance(%s) to fail after server closed", addr)
+	}
+	if _, ok := ProbeExistingInstance("invalid-addr"); ok {
+		t.Fatal("expected invalid address probe to return false")
+	}
+}
