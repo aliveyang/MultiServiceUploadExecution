@@ -84,14 +84,15 @@ type StepConfig struct {
 	CleanRemote  bool     `json:"cleanRemote,omitempty"`
 	BackupRemote bool     `json:"backupRemote,omitempty"`
 
-	// remote_cmd 失败兜底命令
+	// remote_cmd 失败兜底与环境加载配置
 	OnFailCommand string `json:"onFailCommand,omitempty"`
+	LoadProfile   *bool  `json:"loadProfile,omitempty"` // 缺省 true：远端命令执行前自动加载 profile 环境
 
 	// health_check 字段
 	CheckMode   string `json:"checkMode,omitempty"`   // tcp | http
 	CheckPort   int    `json:"checkPort,omitempty"`   // tcp 模式目标端口
 	CheckURL    string `json:"checkURL,omitempty"`    // http 模式检查地址
-	TimeoutSec  int    `json:"timeoutSec,omitempty"`  // 默认 60
+	TimeoutSec  int    `json:"timeoutSec,omitempty"`  // 默认 60 (health_check) / 600 (local_cmd) / 300 (remote_cmd)
 	IntervalSec int    `json:"intervalSec,omitempty"` // 默认 2
 }
 
@@ -103,6 +104,11 @@ func (s *StepConfig) IsEnabled() bool {
 // IsRunOnce 返回本地命令在多服务器任务中是否仅在本机执行一次（缺省为 true）
 func (s *StepConfig) IsRunOnce() bool {
 	return s.RunOnce == nil || *s.RunOnce
+}
+
+// IsLoadProfile 返回远端命令执行前是否自动加载登录环境（缺省为 true）
+func (s *StepConfig) IsLoadProfile() bool {
+	return s.LoadProfile == nil || *s.LoadProfile
 }
 
 // TaskConfig 发布任务（可绑定多台目标服务器，包含有序积木步骤流）
@@ -359,6 +365,9 @@ func validateSteps(taskName string, steps []StepConfig) error {
 			if strings.TrimSpace(st.Name) == "" {
 				st.Name = "本地命令"
 			}
+			if st.TimeoutSec < 0 {
+				st.TimeoutSec = 0
+			}
 		case StepUpload:
 			if strings.TrimSpace(st.Name) == "" {
 				st.Name = "上传文件"
@@ -369,6 +378,9 @@ func validateSteps(taskName string, steps []StepConfig) error {
 		case StepRemoteCmd:
 			if strings.TrimSpace(st.Name) == "" {
 				st.Name = "远端命令"
+			}
+			if st.TimeoutSec < 0 {
+				st.TimeoutSec = 0
 			}
 		case StepHealthCheck:
 			if strings.TrimSpace(st.Name) == "" {
@@ -462,6 +474,7 @@ func cloneEnvConfig(cfg *EnvConfig) *EnvConfig {
 				dstSt := srcSt
 				dstSt.Enabled = cloneBoolPtr(srcSt.Enabled)
 				dstSt.RunOnce = cloneBoolPtr(srcSt.RunOnce)
+				dstSt.LoadProfile = cloneBoolPtr(srcSt.LoadProfile)
 				if srcSt.Exclude != nil {
 					dstSt.Exclude = make([]string, len(srcSt.Exclude))
 					copy(dstSt.Exclude, srcSt.Exclude)

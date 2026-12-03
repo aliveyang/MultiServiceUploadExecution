@@ -516,3 +516,85 @@ func TestSSEHubRingBufferOverflowReplay(t *testing.T) {
 		t.Fatalf("unexpected ring replay range: first=%q last=%q", replay[0].data, replay[4].data)
 	}
 }
+
+func TestSecurityWriteLockLogTailAndHistoryPrune(t *testing.T) {
+	srv, h := newTestServer(t)
+
+	// 1. Sec-Fetch-Site: cross-site 必须拦截 403
+	req := httptest.NewRequest(http.MethodPost, "/api/envs", bytes.NewBufferString(`{"id":"x"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("expected Sec-Fetch-Site: cross-site to return 403, got %d", rr.Code)
+	}
+
+	// 2. 部署执行中 PUT /api/env 必须返回 409
+	srv.isDeploying.Store(true)
+	rr = doJSONReq(t, h, http.MethodPut, "/api/env", config.DefaultEnvConfig("default", "测试", config.EnvLevelTest), "")
+	srv.isDeploying.Store(false)
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("expected PUT /api/env during deployment to return 409, got %d", rr.Code)
+	}
+
+	// 3. 日志超过 2000 行时保留最新尾部（确保最后一行错误可见）
+	col := srv.history.begin("default", "run-tail-test")
+	srv.recordRunEvent(deployer.RunEvent{
+		Type:    deployer.EventRunStarted,
+		Payload: &deployer.RunRecord{ID: "run-tail-test", EnvID: "default", Status: deployer.StatusRunning, Start: time.Now()},
+	})
+	col.observe(deployer.RunEvent{
+		Type:    deployer.EventRunStarted,
+		Payload: &deployer.RunRecord{ID: "run-tail-test", EnvID: "default", Status: deployer.StatusRunning, Start: time.Now()},
+	})
+	for i := 1; i <= maxStepLogsPerNode+50; i++ {
+		ev := deployer.RunEvent{
+			Type: deployer.EventStepLog,
+			Payload: deployer.StepLogPayload{
+				NodeKey: "t1:srv1",
+				StepID:  "st1",
+				Text:    "line-" + strconv.Itoa(i),
+			},
+		}
+		srv.recordRunEvent(ev)
+		col.observe(ev)
+	}
+	srv.runMu.RLock()
+	liveLogs := srv.currentLogs["t1:srv1"]
+	srv.runMu.RUnlock()
+	if len(liveLogs) != maxStepLogsPerNode || liveLogs[0].Text != "line-51" || liveLogs[len(liveLogs)-1].Text != "line-2050" {
+		t.Fatalf("unexpected live tail logs: len=%d first=%q last=%q", len(liveLogs), liveLogs[0].Text, liveLogs[len(liveLogs)-1].Text)
+	}
+
+	// 4. 历史归档超过上限自动清理最旧批次
+	dir := historyDir(srv.workspaceDir, "default")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < maxHistoryRecordsPerEnv+5; i++ {
+		rid := "20260101-0000" + strconv.Itoa(10+i)
+		_ = os.WriteFile(runFilePath(srv.workspaceDir, "default", rid, ".json"), []byte(`{}`), 0644)
+		_ = os.WriteFile(runFilePath(srv.workspaceDir, "default", rid, ".logs.json"), []byte(`{}`), 0644)
+	}
+	pruneOldHistory(dir, maxHistoryRecordsPerEnv)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonCount := 0
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".json") && !strings.HasSuffix(e.Name(), ".logs.json") {
+			jsonCount++
+		}
+	}
+	if jsonCount != maxHistoryRecordsPerEnv {
+		t.Fatalf("expected %d retained history records after prune, got %d", maxHistoryRecordsPerEnv, jsonCount)
+	}
+	if _, err := os.Stat(runFilePath(srv.workspaceDir, "default", "20260101-000010", ".json")); !os.IsNotExist(err) {
+		t.Fatal("expected oldest history json to be pruned")
+	}
+	if _, err := os.Stat(runFilePath(srv.workspaceDir, "default", "20260101-000010", ".logs.json")); !os.IsNotExist(err) {
+		t.Fatal("expected oldest history logs.json to be pruned")
+	}
+}

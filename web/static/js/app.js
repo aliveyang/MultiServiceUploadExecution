@@ -88,6 +88,7 @@ function renderShell() {
     if (state.settings) state.settings.theme = state.theme;
     API.saveSettings({
       maxWorkers: (state.settings && state.settings.maxWorkers) || 10,
+      maxPerServer: (state.settings && state.settings.maxPerServer != null) ? state.settings.maxPerServer : 1,
       listenAddr: (state.settings && state.settings.listenAddrSetting) || '',
       autoOpen: state.settings ? state.settings.autoOpenBrowser : true,
       theme: state.theme

@@ -11,6 +11,7 @@ import (
 
 type settingsView struct {
 	MaxWorkers        int    `json:"maxWorkers"`
+	MaxPerServer      int    `json:"maxPerServer"`
 	ListenAddr        string `json:"listenAddr"`
 	ListenAddrSetting string `json:"listenAddrSetting"`
 	ListenAddrRestart bool   `json:"listenAddrRestart"`
@@ -51,6 +52,7 @@ func (s *Server) writeSettingsView(w http.ResponseWriter) {
 	st := s.currentSettings()
 	view := settingsView{
 		MaxWorkers:        st.MaxWorkers,
+		MaxPerServer:      st.EffectiveMaxPerServer(),
 		ListenAddr:        s.addr,
 		ListenAddrSetting: strings.TrimSpace(st.ListenAddr),
 		AutoOpenBrowser:   st.AutoOpenBrowser == nil || *st.AutoOpenBrowser,
@@ -85,6 +87,10 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 
 	s.settingsMu.Lock()
 	req.ActiveEnv = s.settings.ActiveEnv
+	if req.MaxPerServer == nil && s.settings.MaxPerServer != nil {
+		v := *s.settings.MaxPerServer
+		req.MaxPerServer = &v
+	}
 	if req.Theme == "" {
 		req.Theme = s.settings.Theme
 	}

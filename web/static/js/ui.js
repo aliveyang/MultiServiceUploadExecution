@@ -136,7 +136,10 @@ const STEP_META = {
 };
 
 const REMOTE_SNIPPETS = [
-  { label: '停 Java 并后台启动 JAR', cmd: "pkill -f 'app.*\\.jar' || true\nnohup java -jar app.jar > app.log 2>&1 &" },
+  {
+    label: '停 Java 并后台启动 JAR',
+    cmd: "PIDS=$(pgrep -f '[j]ava.*app.*\\.jar' 2>/dev/null | grep -v -E \"^($$|$PPID)$\" || true)\nif [ -n \"$PIDS\" ]; then\n  kill $PIDS 2>/dev/null || true\n  for i in $(seq 1 15); do\n    ALIVE=\"\"\n    for p in $PIDS; do\n      kill -0 \"$p\" 2>/dev/null && ALIVE=\"$ALIVE $p\"\n    done\n    [ -z \"$ALIVE\" ] && break\n    sleep 1\n  done\n  ALIVE=\"\"\n  for p in $PIDS; do\n    kill -0 \"$p\" 2>/dev/null && ALIVE=\"$ALIVE $p\"\n  done\n  [ -n \"$ALIVE\" ] && kill -9 $ALIVE 2>/dev/null || true\nfi\nif command -v setsid >/dev/null 2>&1; then\n  setsid nohup java -jar app.jar </dev/null > app.log 2>&1 &\nelse\n  nohup java -jar app.jar </dev/null > app.log 2>&1 &\nfi\nPID=$!\nsleep 1\nkill -0 \"$PID\" 2>/dev/null || { tail -n 30 app.log >&2; exit 1; }"
+  },
   { label: 'Systemd 重启服务', cmd: 'sudo systemctl restart my-service' },
   { label: '重载 Nginx', cmd: 'nginx -t && nginx -s reload' },
   { label: 'Docker Compose 重建', cmd: 'docker compose up -d --build' }

@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -31,19 +33,19 @@ func ExecuteLocalCommandEnvContext(ctx context.Context, command string, log *log
 	return ExecuteLocalCommandDirContext(ctx, command, "", extraEnv, log, nil)
 }
 
-// ExecuteLocalCommandDirContext 在指定工作目录下执行本地命令（支持多行命令按行顺序执行、UTF-8/GBK 自动转码及 Context 取消）
+// ExecuteLocalCommandDirContext 在指定工作目录下执行本地命令（支持多行命令按行顺序执行、跨行 cd/环境变量传递、UTF-8/GBK 自动转码及 Context 取消）
 func ExecuteLocalCommandDirContext(ctx context.Context, command, workDir string, extraEnv []string, log *logger.ServiceLogger, onLine func(string)) error {
 	if log == nil {
 		log = logger.NewServiceLogger("Local", 0)
 	}
-	dir := strings.TrimSpace(workDir)
-	if dir != "" {
-		fi, err := os.Stat(dir)
+	curDir := strings.TrimSpace(workDir)
+	if curDir != "" {
+		fi, err := os.Stat(curDir)
 		if err != nil {
-			return fmt.Errorf("工作目录 %q 不可访问: %w", dir, err)
+			return fmt.Errorf("工作目录 %q 不可访问: %w", curDir, err)
 		}
 		if !fi.IsDir() {
-			return fmt.Errorf("工作目录 %q 不是有效文件夹", dir)
+			return fmt.Errorf("工作目录 %q 不是有效文件夹", curDir)
 		}
 	}
 
@@ -52,15 +54,186 @@ func ExecuteLocalCommandDirContext(ctx context.Context, command, workDir string,
 		return nil
 	}
 
+	envMap := make(map[string]string)
+	var envOrder []string
+	setEnvKV := func(k, v string) {
+		if _, exists := envMap[k]; !exists {
+			envOrder = append(envOrder, k)
+		}
+		envMap[k] = v
+	}
+	for _, kv := range extraEnv {
+		if k, v, ok := strings.Cut(kv, "="); ok && k != "" {
+			setEnvKV(k, v)
+		}
+	}
+	buildExtraEnv := func() []string {
+		if len(envOrder) == 0 {
+			return nil
+		}
+		out := make([]string, 0, len(envOrder))
+		for _, k := range envOrder {
+			out = append(out, k+"="+envMap[k])
+		}
+		return out
+	}
+
 	for _, line := range lines {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("本地命令被中止: %w", err)
 		}
-		if err := runSingleLocalLine(ctx, line, dir, extraEnv, log, onLine); err != nil {
+		if nextDir, handled, err := tryHandleLocalCd(line, curDir, envMap); handled {
+			if err != nil {
+				return err
+			}
+			curDir = nextDir
+			log.Info("[本地] cd %s", curDir)
+			if onLine != nil {
+				onLine("$ " + line)
+			}
+			continue
+		}
+		if k, v, handled := tryParseLocalEnvAssign(line, envMap); handled {
+			setEnvKV(k, v)
+			log.Info("[本地] %s", line)
+			if onLine != nil {
+				onLine("$ " + line)
+			}
+			continue
+		}
+		if err := runSingleLocalLine(ctx, line, curDir, buildExtraEnv(), log, onLine); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func hasShellChainOrRedirect(line string) bool {
+	return strings.Contains(line, "&&") || strings.Contains(line, "||") ||
+		strings.ContainsAny(line, "|&;><")
+}
+
+func stripOuterQuotes(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 {
+		if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'') {
+			return s[1 : len(s)-1]
+		}
+	}
+	return s
+}
+
+func lookupLocalEnvVar(name string, envMap map[string]string) (string, bool) {
+	if runtime.GOOS == "windows" {
+		for k, v := range envMap {
+			if strings.EqualFold(k, name) {
+				return v, true
+			}
+		}
+		for _, item := range os.Environ() {
+			if k, v, ok := strings.Cut(item, "="); ok && strings.EqualFold(k, name) {
+				return v, true
+			}
+		}
+		return "", false
+	}
+	if v, ok := envMap[name]; ok {
+		return v, true
+	}
+	return os.LookupEnv(name)
+}
+
+func expandLocalEnvRefs(val string, envMap map[string]string) string {
+	if val == "" {
+		return val
+	}
+	if runtime.GOOS == "windows" {
+		var b strings.Builder
+		b.Grow(len(val))
+		for i := 0; i < len(val); {
+			if val[i] == '%' {
+				if end := strings.IndexByte(val[i+1:], '%'); end > 0 {
+					name := val[i+1 : i+1+end]
+					if v, ok := lookupLocalEnvVar(name, envMap); ok {
+						b.WriteString(v)
+						i = i + 1 + end + 1
+						continue
+					}
+				}
+			}
+			b.WriteByte(val[i])
+			i++
+		}
+		return b.String()
+	}
+	return os.Expand(val, func(name string) string {
+		v, _ := lookupLocalEnvVar(name, envMap)
+		return v
+	})
+}
+
+func tryHandleLocalCd(line, curDir string, envMap map[string]string) (string, bool, error) {
+	if hasShellChainOrRedirect(line) {
+		return "", false, nil
+	}
+	trimmed := strings.TrimSpace(line)
+	lower := strings.ToLower(trimmed)
+	if !strings.HasPrefix(lower, "cd ") && !strings.HasPrefix(lower, "cd\t") {
+		return "", false, nil
+	}
+	arg := strings.TrimSpace(trimmed[2:])
+	if runtime.GOOS == "windows" && len(arg) >= 2 && strings.EqualFold(arg[:2], "/d") && (len(arg) == 2 || arg[2] == ' ' || arg[2] == '\t') {
+		arg = strings.TrimSpace(arg[2:])
+	}
+	arg = expandLocalPath(expandLocalEnvRefs(stripOuterQuotes(arg), envMap))
+	if arg == "" {
+		return "", false, nil
+	}
+	target := arg
+	if !filepath.IsAbs(target) && curDir != "" {
+		target = filepath.Join(curDir, target)
+	}
+	absTarget, err := filepath.Abs(target)
+	if err == nil {
+		target = absTarget
+	}
+	fi, err := os.Stat(target)
+	if err != nil {
+		return "", true, fmt.Errorf("切换目录 %q 失败: %w", target, err)
+	}
+	if !fi.IsDir() {
+		return "", true, fmt.Errorf("切换目录失败：%q 不是有效文件夹", target)
+	}
+	return target, true, nil
+}
+
+func tryParseLocalEnvAssign(line string, envMap map[string]string) (string, string, bool) {
+	if hasShellChainOrRedirect(line) {
+		return "", "", false
+	}
+	trimmed := strings.TrimSpace(line)
+	lower := strings.ToLower(trimmed)
+	var expr string
+	if runtime.GOOS == "windows" {
+		if !strings.HasPrefix(lower, "set ") && !strings.HasPrefix(lower, "set\t") {
+			return "", "", false
+		}
+		expr = strings.TrimSpace(trimmed[3:])
+		if strings.HasPrefix(strings.ToLower(expr), "/p ") || strings.HasPrefix(strings.ToLower(expr), "/a ") {
+			return "", "", false
+		}
+	} else {
+		if !strings.HasPrefix(trimmed, "export ") && !strings.HasPrefix(trimmed, "export\t") {
+			return "", "", false
+		}
+		expr = strings.TrimSpace(trimmed[6:])
+	}
+	k, v, ok := strings.Cut(expr, "=")
+	k = strings.TrimSpace(k)
+	if !ok || k == "" || strings.ContainsAny(k, " \t") {
+		return "", "", false
+	}
+	return k, expandLocalEnvRefs(stripOuterQuotes(v), envMap), true
 }
 
 func splitCommandLines(command string) []string {
@@ -94,7 +267,7 @@ func runSingleLocalLine(ctx context.Context, line, workDir string, extraEnv []st
 		cmd.Dir = workDir
 	}
 	if len(extraEnv) > 0 {
-		cmd.Env = append(os.Environ(), extraEnv...)
+		cmd.Env = mergeEnvSlice(os.Environ(), extraEnv)
 	}
 
 	var lineMu sync.Mutex
@@ -118,6 +291,9 @@ func runSingleLocalLine(ctx context.Context, line, workDir string, extraEnv []st
 
 	if err != nil {
 		if ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return fmt.Errorf("本地命令 %q 执行超时 (canceled): %w", line, ctx.Err())
+			}
 			return fmt.Errorf("本地命令 %q canceled: %w", line, ctx.Err())
 		}
 		return fmt.Errorf("本地命令 %q 执行失败: %w", line, err)
@@ -125,26 +301,74 @@ func runSingleLocalLine(ctx context.Context, line, workDir string, extraEnv []st
 	return nil
 }
 
-// SSHClient 封装 SSH 连接客户端
-type SSHClient struct {
-	client      *ssh.Client
-	server      config.ServerConfig
-	log         *logger.ServiceLogger
-	fingerprint string
+func mergeEnvSlice(base, overrides []string) []string {
+	idxMap := make(map[string]int, len(base))
+	res := make([]string, 0, len(base)+len(overrides))
+	keyNorm := func(k string) string {
+		if runtime.GOOS == "windows" {
+			return strings.ToUpper(k)
+		}
+		return k
+	}
+	for _, item := range base {
+		if k, _, ok := strings.Cut(item, "="); ok {
+			idxMap[keyNorm(k)] = len(res)
+		}
+		res = append(res, item)
+	}
+	for _, item := range overrides {
+		if k, _, ok := strings.Cut(item, "="); ok {
+			nk := keyNorm(k)
+			if pos, exists := idxMap[nk]; exists {
+				res[pos] = item
+				continue
+			}
+			idxMap[nk] = len(res)
+		}
+		res = append(res, item)
+	}
+	return res
 }
 
-// NewSSHClientContext 建立 SSH 连接，支持私钥/密码认证、SHA256 主机指纹强校验与 Context 中断
+func expandLocalPath(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "~" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return home
+		}
+		return trimmed
+	}
+	if strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return filepath.Join(home, trimmed[2:])
+		}
+	}
+	return trimmed
+}
+
+// SSHClient 封装 SSH 连接客户端
+type SSHClient struct {
+	client        *ssh.Client
+	server        config.ServerConfig
+	log           *logger.ServiceLogger
+	fingerprint   string
+	stopKeepalive chan struct{}
+	closeOnce     sync.Once
+}
+
+// NewSSHClientContext 建立 SSH 连接，支持私钥/密码认证、KeyboardInteractive、SHA256 主机指纹强校验与 Context 中断
 func NewSSHClientContext(ctx context.Context, server config.ServerConfig, log *logger.ServiceLogger) (*SSHClient, error) {
 	if log == nil {
 		log = logger.NewServiceLogger("SSH", 0)
 	}
-	authMethods := make([]ssh.AuthMethod, 0, 2)
+	authMethods := make([]ssh.AuthMethod, 0, 3)
 	authType := strings.ToLower(strings.TrimSpace(server.AuthType))
 	useKey := authType == "key" || (authType == "" && strings.TrimSpace(server.PrivateKeyPath) != "")
 	usePwd := authType == "password" || (authType == "" && server.Password != "")
 
 	if useKey && strings.TrimSpace(server.PrivateKeyPath) != "" {
-		keyBytes, err := os.ReadFile(server.PrivateKeyPath)
+		keyPath := expandLocalPath(server.PrivateKeyPath)
+		keyBytes, err := os.ReadFile(keyPath)
 		if err != nil {
 			return nil, fmt.Errorf("读取私钥文件 %q 失败: %w", server.PrivateKeyPath, err)
 		}
@@ -161,7 +385,17 @@ func NewSSHClientContext(ctx context.Context, server config.ServerConfig, log *l
 	}
 
 	if usePwd && server.Password != "" {
-		authMethods = append(authMethods, ssh.Password(server.Password))
+		pwd := server.Password
+		authMethods = append(authMethods,
+			ssh.Password(pwd),
+			ssh.KeyboardInteractive(func(user, instruction string, questions []string, echos []bool) ([]string, error) {
+				answers := make([]string, len(questions))
+				for i := range questions {
+					answers[i] = pwd
+				}
+				return answers, nil
+			}),
+		)
 	}
 	if len(authMethods) == 0 {
 		return nil, fmt.Errorf("未配置有效的 SSH 认证凭据（密码或私钥）")
@@ -226,13 +460,56 @@ func NewSSHClientContext(ctx context.Context, server config.ServerConfig, log *l
 	_ = conn.SetDeadline(time.Time{})
 	client := ssh.NewClient(ncc, chans, reqs)
 
+	sc := &SSHClient{
+		client:        client,
+		server:        server,
+		log:           log,
+		fingerprint:   peerFingerprint,
+		stopKeepalive: make(chan struct{}),
+	}
+	go sc.keepaliveLoop()
+
 	log.Success("SSH 已连接 %s", addr)
-	return &SSHClient{
-		client:      client,
-		server:      server,
-		log:         log,
-		fingerprint: peerFingerprint,
-	}, nil
+	return sc, nil
+}
+
+func (s *SSHClient) keepaliveLoop() {
+	ticker := time.NewTicker(20 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.stopKeepalive:
+			return
+		case <-ticker.C:
+			if s.client == nil {
+				return
+			}
+			_, _, err := s.client.SendRequest("keepalive@openssh.com", true, nil)
+			if err != nil {
+				return
+			}
+		}
+	}
+}
+
+// IsAlive 检测当前 SSH 连接是否仍然存活
+func (s *SSHClient) IsAlive() bool {
+	if s == nil || s.client == nil {
+		return false
+	}
+	resCh := make(chan bool, 1)
+	go func() {
+		_, _, err := s.client.SendRequest("keepalive@openssh.com", true, nil)
+		resCh <- (err == nil)
+	}()
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	select {
+	case ok := <-resCh:
+		return ok
+	case <-timer.C:
+		return false
+	}
 }
 
 // Fingerprint 返回握手过程中获取到的对端公钥 SHA256 指纹
@@ -248,12 +525,18 @@ func (s *SSHClient) Dial(network, addr string) (net.Conn, error) {
 	return s.client.Dial(network, addr)
 }
 
-// Close 关闭 SSH 连接
+// Close 关闭 SSH 连接并停止 KeepAlive 心跳协程
 func (s *SSHClient) Close() error {
-	if s.client != nil {
-		return s.client.Close()
-	}
-	return nil
+	var err error
+	s.closeOnce.Do(func() {
+		if s.stopKeepalive != nil {
+			close(s.stopKeepalive)
+		}
+		if s.client != nil {
+			err = s.client.Close()
+		}
+	})
+	return err
 }
 
 // TestSSHConnectivity 测试 SSH 连通性并返回连接耗时（毫秒）与对端 SHA256 指纹
@@ -268,18 +551,41 @@ func TestSSHConnectivity(ctx context.Context, server config.ServerConfig, log *l
 	return time.Since(start).Milliseconds(), fp, nil
 }
 
-// ExecuteRemoteCommandContext 在远端服务器执行命令，支持实时流式回调与 Context 中断
+func normalizeRemoteCommand(command string) string {
+	normalized := strings.ReplaceAll(command, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "")
+	return strings.TrimSpace(normalized)
+}
+
+func wrapRemoteCommandWithProfile(cmd string) string {
+	return "for __f in /etc/profile \"$HOME/.bash_profile\" \"$HOME/.bash_login\" \"$HOME/.profile\"; do [ -r \"$__f\" ] && . \"$__f\" >/dev/null 2>&1 || true; done\n" + cmd
+}
+
+// ExecuteRemoteCommandContext 在远端服务器执行命令（默认加载登录环境，支持实时流式回调与 Context 中断）
 func (s *SSHClient) ExecuteRemoteCommandContext(ctx context.Context, command string, onLine func(string)) error {
+	return s.ExecuteRemoteCommandWithOptions(ctx, command, true, onLine)
+}
+
+// ExecuteRemoteCommandWithOptions 在远端服务器执行命令，支持按需控制是否加载登录环境
+func (s *SSHClient) ExecuteRemoteCommandWithOptions(ctx context.Context, command string, loadProfile bool, onLine func(string)) error {
 	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("远端命令执行超时 (canceled): %w", err)
+		}
 		return fmt.Errorf("远端命令被中止 (canceled): %w", err)
 	}
-	trimmed := strings.TrimSpace(command)
+	trimmed := normalizeRemoteCommand(command)
 	if trimmed == "" {
 		return nil
 	}
 	s.log.Info("[远端] %s", trimmed)
 	if onLine != nil {
 		onLine("$ " + trimmed)
+	}
+
+	actualCmd := trimmed
+	if loadProfile {
+		actualCmd = wrapRemoteCommandWithProfile(trimmed)
 	}
 
 	session, err := s.client.NewSession()
@@ -318,9 +624,12 @@ func (s *SSHClient) ExecuteRemoteCommandContext(ctx context.Context, command str
 	})
 	defer stopCmdWatch()
 
-	if err := session.Run(trimmed); err != nil {
+	if err := session.Run(actualCmd); err != nil {
 		wg.Wait()
 		if ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return fmt.Errorf("远端命令执行超时 (canceled): %w", ctx.Err())
+			}
 			return fmt.Errorf("远端命令被中止 (canceled): %w", ctx.Err())
 		}
 		return fmt.Errorf("远端命令执行失败: %w", err)
@@ -328,6 +637,28 @@ func (s *SSHClient) ExecuteRemoteCommandContext(ctx context.Context, command str
 
 	wg.Wait()
 	return nil
+}
+
+func (s *SSHClient) executeRemoteProbeQuiet(ctx context.Context, command string) error {
+	if s == nil || s.client == nil {
+		return fmt.Errorf("SSH 连接尚未初始化")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	session, err := s.client.NewSession()
+	if err != nil {
+		return err
+	}
+	defer session.Close()
+
+	stopWatch := context.AfterFunc(ctx, func() {
+		_ = session.Signal(ssh.SIGINT)
+		_ = session.Close()
+	})
+	defer stopWatch()
+
+	return session.Run(normalizeRemoteCommand(command))
 }
 
 const maxLineChunk = 4 * 1024 * 1024

@@ -436,14 +436,32 @@ func (u *SFTPUploader) uploadFileContext(ctx context.Context, localFilePath, rem
 		return fmt.Errorf("读取文件信息 %q 失败: %w", localFilePath, err)
 	}
 
-	dstFile, err := u.sftpClient.Create(remoteFilePath)
+	var origPerm os.FileMode
+	hasExisting := false
+	if existingInfo, statErr := u.sftpClient.Stat(remoteFilePath); statErr == nil && !existingInfo.IsDir() {
+		origPerm = existingInfo.Mode().Perm()
+		hasExisting = true
+	}
+
+	tmpRemotePath := path.Join(remoteDir, fmt.Sprintf(".%s.easydeploy.tmp.%d", path.Base(remoteFilePath), time.Now().UnixNano()))
+	dstFile, err := u.sftpClient.Create(tmpRemotePath)
 	if err != nil {
-		return fmt.Errorf("创建远端文件 %q 失败: %w", remoteFilePath, err)
+		return fmt.Errorf("创建远端临时文件 %q 失败: %w", tmpRemotePath, err)
 	}
 	dstClosed := false
+	cleanedTmp := false
+	cleanupTmp := func() {
+		if !cleanedTmp {
+			cleanedTmp = true
+			_ = u.sftpClient.Remove(tmpRemotePath)
+		}
+	}
 	defer func() {
 		if !dstClosed {
 			_ = dstFile.Close()
+		}
+		if !cleanedTmp {
+			cleanupTmp()
 		}
 	}()
 
@@ -471,10 +489,10 @@ func (u *SFTPUploader) uploadFileContext(ctx context.Context, localFilePath, rem
 				if ctx.Err() != nil {
 					return fmt.Errorf("上传被中止 (canceled): %w", ctx.Err())
 				}
-				return fmt.Errorf("写入远端文件 %q 失败: %w", remoteFilePath, wErr)
+				return fmt.Errorf("写入远端临时文件 %q 失败: %w", tmpRemotePath, wErr)
 			}
 			if nr != nw {
-				return fmt.Errorf("写入远端文件 %q 长度不一致", remoteFilePath)
+				return fmt.Errorf("写入远端临时文件 %q 长度不一致", tmpRemotePath)
 			}
 		}
 		if rErr == io.EOF {
@@ -497,17 +515,46 @@ func (u *SFTPUploader) uploadFileContext(ctx context.Context, localFilePath, rem
 		if ctx.Err() != nil {
 			return fmt.Errorf("上传被中止 (canceled): %w", ctx.Err())
 		}
-		return fmt.Errorf("关闭/刷盘远端文件 %q 失败: %w", remoteFilePath, err)
+		return fmt.Errorf("关闭/刷盘远端临时文件 %q 失败: %w", tmpRemotePath, err)
 	}
-	perm := srcStat.Mode().Perm() & 0755
-	if perm == 0 {
-		perm = 0644
+
+	perm := resolveRemoteFilePerm(remoteFilePath, srcStat.Mode().Perm(), origPerm, hasExisting)
+	_ = u.sftpClient.Chmod(tmpRemotePath, perm)
+
+	if err := u.atomicReplaceRemoteFile(tmpRemotePath, remoteFilePath); err != nil {
+		return fmt.Errorf("原子替换远端文件 %q 失败: %w", remoteFilePath, err)
 	}
-	_ = u.sftpClient.Chmod(remoteFilePath, perm)
+	cleanedTmp = true
 
 	stats.TotalFiles++
 	stats.TotalBytes += written
 	return nil
+}
+
+func resolveRemoteFilePerm(remoteFilePath string, srcPerm, existingRemotePerm os.FileMode, hasExisting bool) os.FileMode {
+	if hasExisting && existingRemotePerm != 0 {
+		return existingRemotePerm
+	}
+	if strings.EqualFold(path.Ext(remoteFilePath), ".sh") {
+		return 0755
+	}
+	perm := srcPerm & 0755
+	if perm == 0 {
+		return 0644
+	}
+	return perm
+}
+
+func (u *SFTPUploader) atomicReplaceRemoteFile(tmpPath, targetPath string) error {
+	if err := u.sftpClient.PosixRename(tmpPath, targetPath); err == nil {
+		return nil
+	}
+	if err := u.sftpClient.Rename(tmpPath, targetPath); err == nil {
+		return nil
+	}
+	// 部分 SFTP 服务端 Rename 不支持覆盖已存在目标，先删除再重命名
+	_ = u.sftpClient.Remove(targetPath)
+	return u.sftpClient.Rename(tmpPath, targetPath)
 }
 
 type progressTracker struct {

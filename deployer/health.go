@@ -68,6 +68,7 @@ func RunHealthCheck(ctx context.Context, sshClient *SSHClient, server config.Ser
 
 	attempt := 0
 	var lastErr error
+	var lastChannel string
 	for {
 		attempt++
 		if err := checkCtx.Err(); err != nil {
@@ -81,14 +82,24 @@ func RunHealthCheck(ctx context.Context, sshClient *SSHClient, server config.Ser
 		}
 
 		var err error
+		var chName string
 		if mode == "http" {
-			err = probeHTTP(checkCtx, sshClient, targetDesc)
+			chName, err = probeHTTP(checkCtx, sshClient, server, targetDesc)
 		} else {
-			err = probeTCP(checkCtx, sshClient, server, step.CheckPort)
+			chName, err = probeTCP(checkCtx, sshClient, server, step.CheckPort)
 		}
-
 		if err == nil {
-			emit(fmt.Sprintf("健康检查通过（第 %d 次探测成功）", attempt))
+			if chName != "" && chName != lastChannel {
+				lastChannel = chName
+				if chName != "SSH隧道" && chName != "直连" {
+					emit(fmt.Sprintf("已自动切换健康检查探测通道：%s", chName))
+				}
+			}
+			if chName != "" {
+				emit(fmt.Sprintf("健康检查通过（%s，第 %d 次探测成功）", chName, attempt))
+			} else {
+				emit(fmt.Sprintf("健康检查通过（第 %d 次探测成功）", attempt))
+			}
 			return nil
 		}
 		lastErr = err
@@ -105,63 +116,89 @@ func RunHealthCheck(ctx context.Context, sshClient *SSHClient, server config.Ser
 	}
 }
 
-func probeTCP(ctx context.Context, sshClient *SSHClient, server config.ServerConfig, port int) error {
+func isTunnelFallbackReason(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "prohibited") ||
+		strings.Contains(msg, "rejected") ||
+		strings.Contains(msg, "open failed") ||
+		strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "administratively")
+}
+
+func isLoopbackTargetHost(host string) bool {
+	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	return h == "127.0.0.1" || h == "localhost" || h == "0.0.0.0" || h == "::1"
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
+}
+
+func probeTCP(ctx context.Context, sshClient *SSHClient, server config.ServerConfig, port int) (string, error) {
 	if sshClient != nil {
 		addr := fmt.Sprintf("127.0.0.1:%d", port)
 		dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
 		conn, err := dialWithContext(dialCtx, func() (net.Conn, error) {
 			return sshClient.Dial("tcp", addr)
 		})
-		if err != nil {
-			return err
+		cancel()
+		if err == nil {
+			_ = conn.Close()
+			return "SSH隧道", nil
 		}
-		_ = conn.Close()
-		return nil
+		tunnelErr := err
+		if isTunnelFallbackReason(tunnelErr) {
+			var directErr error
+			if host := strings.TrimSpace(server.Host); host != "" && !isLoopbackTargetHost(host) {
+				directAddr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
+				d := net.Dialer{Timeout: 5 * time.Second}
+				dConn, dErr := d.DialContext(ctx, "tcp", directAddr)
+				if dErr == nil {
+					_ = dConn.Close()
+					return fmt.Sprintf("直连兜底(%s)", directAddr), nil
+				}
+				directErr = dErr
+			}
+			// 若隧道被禁用且直连不通，通过远端轻量命令探测本地端口
+			probeCmd := fmt.Sprintf(
+				`(exec 3<>/dev/tcp/127.0.0.1/%d) 2>/dev/null || nc -z -w 3 127.0.0.1 %d 2>/dev/null || ss -ltn 2>/dev/null | grep -Eq '[:.]%d([[:space:]]|$)'`,
+				port, port, port,
+			)
+			probeCtx, pCancel := context.WithTimeout(ctx, 5*time.Second)
+			pErr := sshClient.executeRemoteProbeQuiet(probeCtx, probeCmd)
+			pCancel()
+			if pErr == nil {
+				return "远端命令兜底", nil
+			}
+			if directErr != nil {
+				return "SSH隧道+兜底", fmt.Errorf("SSH隧道失败(%v)，直连失败(%v)，远端探测失败(%v)", tunnelErr, directErr, pErr)
+			}
+			return "SSH隧道+远端兜底", fmt.Errorf("SSH隧道失败(%v)，远端探测失败(%v)", tunnelErr, pErr)
+		}
+		return "SSH隧道", tunnelErr
 	}
 
 	addr := net.JoinHostPort(server.Host, fmt.Sprintf("%d", port))
 	d := net.Dialer{Timeout: 5 * time.Second}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return err
+		return "直连", err
 	}
 	_ = conn.Close()
-	return nil
+	return "直连", nil
 }
 
-func probeHTTP(ctx context.Context, sshClient *SSHClient, rawURL string) error {
-	parsed, err := url.Parse(rawURL)
-	if err != nil {
-		return fmt.Errorf("URL 格式无效: %w", err)
-	}
-
+func doHTTPGetOnce(ctx context.Context, dialCtxFn func(context.Context, string, string) (net.Conn, error), rawURL string) error {
 	transport := &http.Transport{
 		DisableKeepAlives: true,
 	}
-	defer transport.CloseIdleConnections()
-	host := strings.ToLower(parsed.Hostname())
-	// 当目标地址指向远端本机且存在 SSH 连接时，自动经由 SSH 隧道发起探测；直连模式亦将 0.0.0.0 归一为 127.0.0.1
-	if sshClient != nil && (host == "127.0.0.1" || host == "localhost" || host == "0.0.0.0" || host == "::1") {
-		transport.DialContext = func(dCtx context.Context, network, addr string) (net.Conn, error) {
-			if strings.HasPrefix(addr, "0.0.0.0:") {
-				addr = "127.0.0.1:" + strings.TrimPrefix(addr, "0.0.0.0:")
-			}
-			dialCtx, cancel := context.WithTimeout(dCtx, 5*time.Second)
-			defer cancel()
-			return dialWithContext(dialCtx, func() (net.Conn, error) {
-				return sshClient.Dial(network, addr)
-			})
-		}
-	} else if host == "0.0.0.0" {
-		d := net.Dialer{Timeout: 5 * time.Second}
-		transport.DialContext = func(dCtx context.Context, network, addr string) (net.Conn, error) {
-			if strings.HasPrefix(addr, "0.0.0.0:") {
-				addr = "127.0.0.1:" + strings.TrimPrefix(addr, "0.0.0.0:")
-			}
-			return d.DialContext(dCtx, network, addr)
-		}
+	if dialCtxFn != nil {
+		transport.DialContext = dialCtxFn
 	}
+	defer transport.CloseIdleConnections()
 
 	client := &http.Client{
 		Transport: transport,
@@ -184,6 +221,76 @@ func probeHTTP(ctx context.Context, sshClient *SSHClient, rawURL string) error {
 	return nil
 }
 
+func probeHTTP(ctx context.Context, sshClient *SSHClient, server config.ServerConfig, rawURL string) (string, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return "", fmt.Errorf("URL 格式无效: %w", err)
+	}
+
+	host := strings.ToLower(parsed.Hostname())
+	// 当目标地址指向远端本机且存在 SSH 连接时，优先经由 SSH 隧道发起探测
+	if sshClient != nil && isLoopbackTargetHost(host) {
+		tunnelDial := func(dCtx context.Context, network, addr string) (net.Conn, error) {
+			if strings.HasPrefix(addr, "0.0.0.0:") {
+				addr = "127.0.0.1:" + strings.TrimPrefix(addr, "0.0.0.0:")
+			}
+			dialCtx, cancel := context.WithTimeout(dCtx, 5*time.Second)
+			defer cancel()
+			return dialWithContext(dialCtx, func() (net.Conn, error) {
+				return sshClient.Dial(network, addr)
+			})
+		}
+		tunnelErr := doHTTPGetOnce(ctx, tunnelDial, rawURL)
+		if tunnelErr == nil {
+			return "SSH隧道", nil
+		}
+		if isTunnelFallbackReason(tunnelErr) {
+			var directErr error
+			if srvHost := strings.TrimSpace(server.Host); srvHost != "" && !isLoopbackTargetHost(srvHost) {
+				altURL := *parsed
+				if port := parsed.Port(); port != "" {
+					altURL.Host = net.JoinHostPort(srvHost, port)
+				} else {
+					altURL.Host = srvHost
+				}
+				if dErr := doHTTPGetOnce(ctx, nil, altURL.String()); dErr == nil {
+					return fmt.Sprintf("直连兜底(%s)", altURL.Host), nil
+				} else {
+					directErr = dErr
+				}
+			}
+			quotedURL := shellSingleQuote(rawURL)
+			probeCmd := fmt.Sprintf(
+				`curl -fsS --max-time 5 %s >/dev/null 2>&1 || wget -qO- -T 5 %s >/dev/null 2>&1`,
+				quotedURL, quotedURL,
+			)
+			probeCtx, pCancel := context.WithTimeout(ctx, 6*time.Second)
+			pErr := sshClient.executeRemoteProbeQuiet(probeCtx, probeCmd)
+			pCancel()
+			if pErr == nil {
+				return "远端curl兜底", nil
+			}
+			if directErr != nil {
+				return "SSH隧道+兜底", fmt.Errorf("SSH隧道失败(%v)，直连失败(%v)，远端curl失败(%v)", tunnelErr, directErr, pErr)
+			}
+			return "SSH隧道+远端兜底", fmt.Errorf("SSH隧道失败(%v)，远端curl失败(%v)", tunnelErr, pErr)
+		}
+		return "SSH隧道", tunnelErr
+	}
+
+	var directDial func(context.Context, string, string) (net.Conn, error)
+	if host == "0.0.0.0" {
+		d := net.Dialer{Timeout: 5 * time.Second}
+		directDial = func(dCtx context.Context, network, addr string) (net.Conn, error) {
+			if strings.HasPrefix(addr, "0.0.0.0:") {
+				addr = "127.0.0.1:" + strings.TrimPrefix(addr, "0.0.0.0:")
+			}
+			return d.DialContext(dCtx, network, addr)
+		}
+	}
+	return "直连", doHTTPGetOnce(ctx, directDial, rawURL)
+}
+
 func dialWithContext(ctx context.Context, dialFn func() (net.Conn, error)) (net.Conn, error) {
 	type res struct {
 		c   net.Conn
@@ -204,6 +311,10 @@ func dialWithContext(ctx context.Context, dialFn func() (net.Conn, error)) (net.
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case r := <-ch:
+		if ctx.Err() != nil && r.c != nil {
+			_ = r.c.Close()
+			return nil, ctx.Err()
+		}
 		return r.c, r.err
 	}
 }

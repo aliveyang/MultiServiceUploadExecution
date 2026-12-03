@@ -15,19 +15,36 @@ const SettingsFileName = "settings.json"
 
 // 运行时设置默认值
 const (
-	DefaultMaxWorkers = 10
-	DefaultListenAddr = "127.0.0.1:8080"
-	DefaultTheme      = "light"
+	DefaultMaxWorkers   = 10
+	DefaultMaxPerServer = 1
+	DefaultListenAddr   = "127.0.0.1:8080"
+	DefaultTheme        = "light"
 )
 
 // Settings 控制台运行时设置（settings.json）
-// 安全红线：监听地址默认值恒为本地回环 127.0.0.1:8080，修改仅落盘、需重启进程生效
+// 安全红线：监听地址仅允许本地回环地址（默认 127.0.0.1:8080），修改仅落盘、需重启进程生效
 type Settings struct {
 	MaxWorkers      int    `json:"maxWorkers,omitempty"`
+	MaxPerServer    *int   `json:"maxPerServer,omitempty"`
 	ListenAddr      string `json:"listenAddr,omitempty"`
 	AutoOpenBrowser *bool  `json:"autoOpen,omitempty"`
 	ActiveEnv       string `json:"activeEnv,omitempty"`
 	Theme           string `json:"theme,omitempty"` // light | dark
+}
+
+func intPtr(v int) *int {
+	return &v
+}
+
+// EffectiveMaxPerServer 返回生效的单机最大并发数（默认 1，0 表示不限）
+func (st *Settings) EffectiveMaxPerServer() int {
+	if st == nil || st.MaxPerServer == nil {
+		return DefaultMaxPerServer
+	}
+	if *st.MaxPerServer < 0 {
+		return DefaultMaxPerServer
+	}
+	return *st.MaxPerServer
 }
 
 // SettingsPath 解析 settings.json 路径
@@ -39,8 +56,9 @@ func SettingsPath(wsDir string) string {
 // LoadSettings 读取运行时设置；文件不存在或字段缺省时返回带默认值的配置
 func LoadSettings(wsDir string) (*Settings, error) {
 	st := &Settings{
-		MaxWorkers: DefaultMaxWorkers,
-		Theme:      DefaultTheme,
+		MaxWorkers:   DefaultMaxWorkers,
+		MaxPerServer: intPtr(DefaultMaxPerServer),
+		Theme:        DefaultTheme,
 	}
 
 	data, err := os.ReadFile(SettingsPath(wsDir))
@@ -59,8 +77,13 @@ func LoadSettings(wsDir string) (*Settings, error) {
 	if loaded.MaxWorkers > 0 {
 		st.MaxWorkers = loaded.MaxWorkers
 	}
+	if loaded.MaxPerServer != nil && *loaded.MaxPerServer >= 0 {
+		st.MaxPerServer = intPtr(*loaded.MaxPerServer)
+	}
 	if addr := strings.TrimSpace(loaded.ListenAddr); addr != "" {
-		st.ListenAddr = addr
+		if host, _, splitErr := net.SplitHostPort(addr); splitErr == nil && isLoopbackHost(host) {
+			st.ListenAddr = addr
+		}
 	}
 	if loaded.AutoOpenBrowser != nil {
 		st.AutoOpenBrowser = loaded.AutoOpenBrowser
@@ -85,15 +108,30 @@ func SaveSettings(wsDir string, st *Settings) error {
 	return writeJSONAtomic(SettingsPath(wsDir), ".settings-*.tmp", st)
 }
 
+func isLoopbackHost(host string) bool {
+	h := strings.Trim(strings.TrimSpace(host), "[]")
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
 // Validate 校验设置字段合法性
 func (st *Settings) Validate() error {
 	if st.MaxWorkers < 0 || st.MaxWorkers > 200 {
 		return fmt.Errorf("maxWorkers 必须介于 0 到 200 之间（0 表示默认 10），当前为 %d", st.MaxWorkers)
 	}
+	if st.MaxPerServer != nil && (*st.MaxPerServer < 0 || *st.MaxPerServer > 50) {
+		return fmt.Errorf("maxPerServer 必须介于 0 到 50 之间（0 表示不限），当前为 %d", *st.MaxPerServer)
+	}
 	if addr := strings.TrimSpace(st.ListenAddr); addr != "" {
-		_, portStr, err := net.SplitHostPort(addr)
+		host, portStr, err := net.SplitHostPort(addr)
 		if err != nil {
 			return fmt.Errorf("listenAddr 必须符合 host:port 格式，当前为 %q", st.ListenAddr)
+		}
+		if !isLoopbackHost(host) {
+			return fmt.Errorf("安全限制：listenAddr 仅允许本地回环地址（127.0.0.1 / localhost / [::1]），当前为 %q", st.ListenAddr)
 		}
 		port, err := strconv.Atoi(portStr)
 		if err != nil || port <= 0 || port > 65535 {

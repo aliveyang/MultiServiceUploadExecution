@@ -145,8 +145,11 @@ func (s *Server) resolveEnvPath(r *http.Request) (string, string) {
 	return p, envID
 }
 
-// checkLocalOrigin 校验 Origin / Referer 是否来自本地回环地址，防止跨站请求伪造 (CSRF)
+// checkLocalOrigin 校验 Sec-Fetch-Site 与 Origin / Referer 是否来自本地回环地址，防止跨站请求伪造 (CSRF)
 func checkLocalOrigin(r *http.Request) bool {
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		return false
+	}
 	isLoopbackURL := func(raw string) bool {
 		u, err := url.Parse(raw)
 		if err != nil || u.Host == "" {

@@ -59,6 +59,7 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	plan.MaxPerServer = s.effectiveMaxPerServer()
 
 	err = s.startPlanAsync(plan)
 	s.configMu.RUnlock()
@@ -135,6 +136,7 @@ func (s *Server) handleDeployRetry(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	plan.MaxPerServer = s.effectiveMaxPerServer()
 
 	err = s.startPlanAsync(plan)
 	s.configMu.RUnlock()
@@ -294,10 +296,7 @@ func (s *Server) recordRunEvent(ev deployer.RunEvent) {
 		}
 	case deployer.EventStepLog:
 		if p, ok := ev.Payload.(deployer.StepLogPayload); ok {
-			list := s.currentLogs[p.NodeKey]
-			if len(list) < 2000 {
-				s.currentLogs[p.NodeKey] = append(list, p)
-			}
+			s.currentLogs[p.NodeKey] = appendCappedLogs(s.currentLogs[p.NodeKey], p, maxStepLogsPerNode)
 		}
 	}
 }
@@ -402,6 +401,11 @@ func (s *Server) effectiveMaxWorkers() int {
 	return config.DefaultMaxWorkers
 }
 
+func (s *Server) effectiveMaxPerServer() int {
+	st := s.currentSettings()
+	return st.EffectiveMaxPerServer()
+}
+
 func buildRunPlanFromRequest(cfg *config.EnvConfig, envID string, req deployRequest, maxWorkers int) (*deployer.RunPlan, error) {
 	var rawStages [][]string
 	switch {
@@ -492,11 +496,27 @@ func buildRunPlanFromRequest(cfg *config.EnvConfig, envID string, req deployRequ
 		return nil, fmt.Errorf("未选中任何有效任务")
 	}
 
+	var overridesCopy map[string]deployer.TaskOverrideRecord
+	if len(req.Overrides) > 0 {
+		overridesCopy = make(map[string]deployer.TaskOverrideRecord, len(req.Overrides))
+		for tid, ov := range req.Overrides {
+			if len(ov.SkipStepIDs) > 0 {
+				overridesCopy[tid] = deployer.TaskOverrideRecord{
+					SkipStepIDs: append([]string(nil), ov.SkipStepIDs...),
+				}
+			}
+		}
+		if len(overridesCopy) == 0 {
+			overridesCopy = nil
+		}
+	}
+
 	return &deployer.RunPlan{
 		RunID:      deployer.NewRunID(),
 		EnvID:      envID,
 		EnvName:    cfg.Meta.Name,
 		Stages:     stages,
 		MaxWorkers: maxWorkers,
+		Overrides:  overridesCopy,
 	}, nil
 }

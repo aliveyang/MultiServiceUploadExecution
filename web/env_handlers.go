@@ -219,6 +219,11 @@ func (s *Server) handleSaveEnv(w http.ResponseWriter, r *http.Request) {
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 
+	if s.isDeploying.Load() {
+		writeJSONError(w, http.StatusConflict, "部署执行中，暂不允许修改环境配置")
+		return
+	}
+
 	if orig, err := config.LoadRawEnvConfig(p); err == nil && orig != nil {
 		config.MergePreservingSecrets(orig, &incoming)
 	}

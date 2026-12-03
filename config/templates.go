@@ -52,7 +52,7 @@ func DefaultTaskTemplates() []TaskTemplate {
 			Steps: []StepConfig{
 				{ID: "st-1", Type: StepLocalCmd, Name: "Maven 打包", Command: "mvn clean package -DskipTests", RunOnce: boolPtr(true)},
 				{ID: "st-2", Type: StepUpload, Name: "上传 JAR 包", LocalPath: "target/*.jar", RemotePath: "/opt/apps/java-service/", BackupRemote: true},
-				{ID: "st-3", Type: StepRemoteCmd, Name: "重启 Java 服务", Command: "cd /opt/apps/java-service && pkill -f 'java-service.*\\.jar' || true && nohup java -jar *.jar > app.log 2>&1 &"},
+				{ID: "st-3", Type: StepRemoteCmd, Name: "重启 Java 服务", Command: "cd /opt/apps/java-service || exit 1\nPIDS=$(pgrep -f '[j]ava.*java-service.*\\.jar' 2>/dev/null | grep -v -E \"^($$|$PPID)$\" || true)\nif [ -n \"$PIDS\" ]; then\n  kill $PIDS 2>/dev/null || true\n  for i in $(seq 1 15); do\n    ALIVE=\"\"\n    for p in $PIDS; do\n      kill -0 \"$p\" 2>/dev/null && ALIVE=\"$ALIVE $p\"\n    done\n    [ -z \"$ALIVE\" ] && break\n    sleep 1\n  done\n  ALIVE=\"\"\n  for p in $PIDS; do\n    kill -0 \"$p\" 2>/dev/null && ALIVE=\"$ALIVE $p\"\n  done\n  [ -n \"$ALIVE\" ] && kill -9 $ALIVE 2>/dev/null || true\nfi\nset -- $(ls -1t *.jar 2>/dev/null | grep -v '^original-' || true)\nJAR=\"$1\"\n[ -n \"$JAR\" ] && [ -f \"$JAR\" ] || { echo \"未找到可启动的 JAR\" >&2; exit 1; }\nif command -v setsid >/dev/null 2>&1; then\n  setsid nohup java -jar \"$JAR\" </dev/null > app.log 2>&1 &\nelse\n  nohup java -jar \"$JAR\" </dev/null > app.log 2>&1 &\nfi\nPID=$!\nsleep 1\nkill -0 \"$PID\" 2>/dev/null || { tail -n 30 app.log >&2; exit 1; }"},
 				{ID: "st-4", Type: StepHealthCheck, Name: "端口健康检查", CheckMode: "tcp", CheckPort: 8080, TimeoutSec: 60, IntervalSec: 2},
 			},
 		},

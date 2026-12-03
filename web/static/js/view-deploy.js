@@ -637,11 +637,29 @@ function assignInitialLogSeqs(logsMap) {
   }
 }
 
+let sseHasOpenedOnce = false;
+
 function ensureSSE() {
   if (state.es) return;
   const es = new EventSource('/api/deploy/events');
   state.es = es;
-  es.onopen = () => { state.esConnected = true; if (currentPage === 'execution') queueExecRender(); };
+  es.onopen = async () => {
+    const isReconnect = sseHasOpenedOnce;
+    sseHasOpenedOnce = true;
+    state.esConnected = true;
+    if (isReconnect && !state.viewingHistory) {
+      try {
+        const cur = await API.currentDeploy();
+        if (cur && cur.run && !state.viewingHistory) {
+          state.run = cur.run;
+          state.runLogs = cur.logs || {};
+          assignInitialLogSeqs(state.runLogs);
+          resetExecRenderState();
+        }
+      } catch (_) {}
+    }
+    if (currentPage === 'execution') queueExecRender();
+  };
   es.onerror = () => { state.esConnected = false; if (currentPage === 'execution') queueExecRender(); };
 
   es.addEventListener('run_started', ev => {

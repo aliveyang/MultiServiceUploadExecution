@@ -18,7 +18,25 @@ import (
 	"multi-service-deploy/logger"
 )
 
+const (
+	maxStepLogsPerNode      = 2000
+	maxHistoryRecordsPerEnv = 100
+)
+
 var runIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+func appendCappedLogs(list []deployer.StepLogPayload, item deployer.StepLogPayload, limit int) []deployer.StepLogPayload {
+	if limit <= 0 {
+		return append(list, item)
+	}
+	if len(list) >= limit {
+		keep := limit - 1
+		copy(list, list[len(list)-keep:])
+		list[keep] = item
+		return list[:limit]
+	}
+	return append(list, item)
+}
 
 func historyDir(wsDir, envID string) string {
 	return filepath.Join(wsDir, envID, "history")
@@ -76,10 +94,7 @@ func (c *runCollector) observe(ev deployer.RunEvent) {
 	case deployer.EventStepLog:
 		if p, ok := ev.Payload.(deployer.StepLogPayload); ok {
 			c.logMu.Lock()
-			list := c.logs[p.NodeKey]
-			if len(list) < 2000 {
-				c.logs[p.NodeKey] = append(list, p)
-			}
+			c.logs[p.NodeKey] = appendCappedLogs(c.logs[p.NodeKey], p, maxStepLogsPerNode)
 			c.logMu.Unlock()
 		}
 	}
@@ -157,6 +172,36 @@ func (c *runCollector) persist() {
 		if err := writeHistoryFileAtomic(dir, runFilePath(c.wsDir, c.scope, recCopy.ID, ".logs.json"), logData); err != nil {
 			logger.Error("写入节点日志归档失败: %v", err)
 		}
+	}
+	pruneOldHistory(dir, maxHistoryRecordsPerEnv)
+}
+
+func pruneOldHistory(dir string, maxKeep int) {
+	if maxKeep <= 0 {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	names := make([]string, 0, len(entries))
+	for _, ent := range entries {
+		name := ent.Name()
+		if ent.IsDir() || !strings.HasPrefix(name, "run-") || !strings.HasSuffix(name, ".json") || strings.HasSuffix(name, ".logs.json") {
+			continue
+		}
+		names = append(names, name)
+	}
+	if len(names) <= maxKeep {
+		return
+	}
+	sort.Slice(names, func(i, j int) bool {
+		return names[i] > names[j]
+	})
+	for _, name := range names[maxKeep:] {
+		_ = os.Remove(filepath.Join(dir, name))
+		logName := strings.TrimSuffix(name, ".json") + ".logs.json"
+		_ = os.Remove(filepath.Join(dir, logName))
 	}
 }
 

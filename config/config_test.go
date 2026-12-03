@@ -221,3 +221,79 @@ func TestCloneEnvConfigDeepCopyIndependence(t *testing.T) {
 		t.Fatalf("mutating cloned config leaked into original: %+v", orig)
 	}
 }
+
+func TestSettingsLoopbackAndMaxPerServerAndLoadProfile(t *testing.T) {
+	wsDir := t.TempDir()
+
+	// 1. 默认 MaxPerServer 为 1，显式设 0 可持久化并加载
+	st, err := LoadSettings(wsDir)
+	if err != nil {
+		t.Fatalf("LoadSettings default failed: %v", err)
+	}
+	if st.EffectiveMaxPerServer() != 1 {
+		t.Fatalf("expected default EffectiveMaxPerServer=1, got %d", st.EffectiveMaxPerServer())
+	}
+
+	zero := 0
+	if err := SaveSettings(wsDir, &Settings{MaxWorkers: 10, MaxPerServer: &zero, ListenAddr: "127.0.0.1:8080"}); err != nil {
+		t.Fatalf("SaveSettings with maxPerServer=0 failed: %v", err)
+	}
+	loaded, err := LoadSettings(wsDir)
+	if err != nil {
+		t.Fatalf("LoadSettings reload failed: %v", err)
+	}
+	if loaded.EffectiveMaxPerServer() != 0 {
+		t.Fatalf("expected reloaded EffectiveMaxPerServer=0, got %d", loaded.EffectiveMaxPerServer())
+	}
+
+	badMps := -1
+	if err := (&Settings{MaxPerServer: &badMps}).Validate(); err == nil {
+		t.Fatal("expected maxPerServer=-1 to be rejected")
+	}
+	overMps := 51
+	if err := (&Settings{MaxPerServer: &overMps}).Validate(); err == nil {
+		t.Fatal("expected maxPerServer=51 to be rejected")
+	}
+
+	// 2. ListenAddr 必须严格为本地回环地址（含磁盘直读兜底校验）
+	for _, validAddr := range []string{"", "127.0.0.1:8080", "localhost:9090", "[::1]:8080"} {
+		if err := (&Settings{ListenAddr: validAddr}).Validate(); err != nil {
+			t.Errorf("expected loopback listenAddr %q to be valid, got %v", validAddr, err)
+		}
+	}
+	for _, invalidAddr := range []string{"0.0.0.0:8080", "192.168.1.10:8080", "[::]:8080", "example.com:8080"} {
+		if err := (&Settings{ListenAddr: invalidAddr}).Validate(); err == nil {
+			t.Errorf("expected non-loopback listenAddr %q to be rejected", invalidAddr)
+		}
+	}
+	if err := writeJSONAtomic(SettingsPath(wsDir), ".settings-bad-*.tmp", &Settings{MaxWorkers: 5, ListenAddr: "0.0.0.0:8080"}); err != nil {
+		t.Fatal(err)
+	}
+	diskLoaded, err := LoadSettings(wsDir)
+	if err != nil {
+		t.Fatalf("LoadSettings failed: %v", err)
+	}
+	if diskLoaded.ListenAddr != "" {
+		t.Fatalf("expected non-loopback ListenAddr from disk to be ignored, got %q", diskLoaded.ListenAddr)
+	}
+
+	// 3. StepConfig.IsLoadProfile 默认 true，设置 false 后深拷贝独立
+	lp := false
+	step := StepConfig{ID: "s1", Type: StepRemoteCmd, LoadProfile: &lp}
+	if (&StepConfig{Type: StepRemoteCmd}).IsLoadProfile() != true {
+		t.Fatal("expected nil LoadProfile to default to true")
+	}
+	if step.IsLoadProfile() != false {
+		t.Fatal("expected explicit LoadProfile=false")
+	}
+	origCfg := &EnvConfig{
+		Version: CurrentConfigVersion,
+		Meta:    EnvMeta{Name: "t", Level: EnvLevelTest},
+		Tasks:   []TaskConfig{{ID: "t1", Name: "t1", Steps: []StepConfig{step}}},
+	}
+	cp := cloneEnvConfig(origCfg)
+	*cp.Tasks[0].Steps[0].LoadProfile = true
+	if origCfg.Tasks[0].Steps[0].IsLoadProfile() {
+		t.Fatal("mutating cloned LoadProfile leaked into original")
+	}
+}

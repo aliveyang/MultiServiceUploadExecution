@@ -1,8 +1,9 @@
 'use strict';
 
 function renderSettingsView(root) {
-  const st = state.settings || { maxWorkers: 10, listenAddr: '127.0.0.1:8080', autoOpenBrowser: true, listenAddrDefault: '127.0.0.1:8080' };
+  const st = state.settings || { maxWorkers: 10, maxPerServer: 1, listenAddr: '127.0.0.1:8080', autoOpenBrowser: true, listenAddrDefault: '127.0.0.1:8080' };
   const envs = state.envs || [];
+  const curMaxPerServer = st.maxPerServer != null ? st.maxPerServer : 1;
 
   root.innerHTML = `
     <div class="page">
@@ -63,9 +64,13 @@ function renderSettingsView(root) {
             <input class="input" type="number" id="stMaxWorkers" value="${st.maxWorkers || 10}">
           </div>
           <div class="field">
-            <label>本地监听地址（修改后重启生效，默认 127.0.0.1:8080）</label>
-            <input class="input mono" id="stListenAddr" value="${esc(st.listenAddrSetting || st.listenAddr || '127.0.0.1:8080')}">
+            <label>单机最大并发数（默认 1 串行，0 不限）</label>
+            <input class="input" type="number" min="0" max="50" id="stMaxPerServer" value="${curMaxPerServer}">
           </div>
+        </div>
+        <div class="field">
+          <label>本地监听地址（仅限本地回环，修改后重启生效，默认 127.0.0.1:8080）</label>
+          <input class="input mono" id="stListenAddr" value="${esc(st.listenAddrSetting || st.listenAddr || '127.0.0.1:8080')}">
         </div>
         <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
           <input type="checkbox" id="stAutoOpen" ${st.autoOpenBrowser ? 'checked' : ''}> 启动时自动打开浏览器
@@ -121,6 +126,7 @@ function renderSettingsView(root) {
       const ok = await confirmDialog('删除环境', `确定删除环境「${id}」吗？该环境下的服务器和任务配置将被移除。`, '确认删除', true);
       if (!ok) return;
       try {
+        await flushAutoSave();
         await API.deleteEnv(id);
         await reloadEnvListAndConfig();
         toast('已删除环境 ' + id, 'ok');
@@ -167,8 +173,11 @@ function renderSettingsView(root) {
 
   document.getElementById('stSaveBtn').onclick = async () => {
     try {
+      const mpsRaw = parseInt(document.getElementById('stMaxPerServer').value, 10);
+      const maxPerServer = Number.isNaN(mpsRaw) ? 1 : mpsRaw;
       const res = await API.saveSettings({
         maxWorkers: parseInt(document.getElementById('stMaxWorkers').value, 10) || 10,
+        maxPerServer,
         listenAddr: document.getElementById('stListenAddr').value.trim(),
         autoOpen: document.getElementById('stAutoOpen').checked,
         theme: state.theme
@@ -213,6 +222,7 @@ function openCreateEnvModal() {
     const id = document.getElementById('neId').value.trim();
     if (!id) { toast('请填写环境标识', 'err'); return; }
     try {
+      await flushAutoSave();
       await API.createEnv({
         id,
         name: document.getElementById('neName').value.trim() || id,

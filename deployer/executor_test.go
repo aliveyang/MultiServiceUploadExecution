@@ -229,3 +229,58 @@ func TestRunHealthCheckInvalidURLFastFail(t *testing.T) {
 		t.Fatalf("expected fast fail on invalid URL, took %v", time.Since(start))
 	}
 }
+
+func TestExpandLocalPathAndRemoteNormalization(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err == nil && home != "" {
+		if got := expandLocalPath("~"); got != home {
+			t.Errorf("expandLocalPath(~) = %q, want %q", got, home)
+		}
+		want := filepath.Join(home, ".ssh", "id_ed25519")
+		if got := expandLocalPath("~/.ssh/id_ed25519"); got != want {
+			t.Errorf("expandLocalPath(~/.ssh/id_ed25519) = %q, want %q", got, want)
+		}
+	}
+	if got := expandLocalPath("/opt/keys/id_rsa"); got != "/opt/keys/id_rsa" {
+		t.Errorf("expected absolute path untouched, got %q", got)
+	}
+
+	norm := normalizeRemoteCommand("  cd /opt/app\r\nnohup java -jar app.jar\r\n  ")
+	if strings.Contains(norm, "\r") || norm != "cd /opt/app\nnohup java -jar app.jar" {
+		t.Fatalf("unexpected normalized remote command: %q", norm)
+	}
+	wrapped := wrapRemoteCommandWithProfile(norm)
+	if !strings.Contains(wrapped, "/etc/profile") || !strings.Contains(wrapped, norm) {
+		t.Fatalf("unexpected profile wrapper: %q", wrapped)
+	}
+}
+
+func TestExecuteLocalMultiLineStatePropagation(t *testing.T) {
+	baseDir := t.TempDir()
+	subDir := filepath.Join(baseDir, "sub")
+	if err := os.MkdirAll(subDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "hello.txt"), []byte("ok"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var cmd string
+	if runtime.GOOS == "windows" {
+		cmd = "cd sub\nset MY_MULTI_ENV=multi\nset MY_MULTI_ENV=%MY_MULTI_ENV%-ok\nif exist hello.txt echo FOUND_%MY_MULTI_ENV%"
+	} else {
+		cmd = "cd sub\nexport MY_MULTI_ENV=multi\nexport MY_MULTI_ENV=\"${MY_MULTI_ENV}-ok\"\ntest -f hello.txt && echo FOUND_${MY_MULTI_ENV}"
+	}
+
+	var lines []string
+	err := ExecuteLocalCommandDirContext(context.Background(), cmd, baseDir, nil, logger.NewServiceLogger("test", 0), func(l string) {
+		lines = append(lines, l)
+	})
+	if err != nil {
+		t.Fatalf("ExecuteLocalCommandDirContext failed: %v", err)
+	}
+	joined := strings.Join(lines, "\n")
+	if !strings.Contains(joined, "FOUND_multi-ok") {
+		t.Fatalf("expected cross-line cd and env to take effect, got:\n%s", joined)
+	}
+}

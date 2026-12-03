@@ -16,7 +16,7 @@ import (
 )
 
 // Version 当前版本
-var Version = "2.0.1"
+var Version = "2.0.2"
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

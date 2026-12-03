@@ -13,6 +13,12 @@ import (
 	"multi-service-deploy/logger"
 )
 
+// 命令步骤默认超时时间（秒）
+const (
+	DefaultLocalCmdTimeoutSec  = 600
+	DefaultRemoteCmdTimeoutSec = 300
+)
+
 // PlanTask 单个任务在本次运行中的执行计划
 type PlanTask struct {
 	Task          config.TaskConfig
@@ -23,12 +29,14 @@ type PlanTask struct {
 
 // RunPlan 完整多波次发布计划
 type RunPlan struct {
-	RunID      string
-	EnvID      string
-	EnvName    string
-	Stages     [][]PlanTask
-	MaxWorkers int
-	OnEvent    func(RunEvent)
+	RunID        string
+	EnvID        string
+	EnvName      string
+	Stages       [][]PlanTask
+	MaxWorkers   int
+	MaxPerServer int
+	Overrides    map[string]TaskOverrideRecord
+	OnEvent      func(RunEvent)
 }
 
 type nodePlan struct {
@@ -45,6 +53,19 @@ func NewRunID() string {
 	return strings.ReplaceAll(time.Now().Format("20060102-150405.000"), ".", "-")
 }
 
+func cloneTaskOverrides(src map[string]TaskOverrideRecord) map[string]TaskOverrideRecord {
+	if len(src) == 0 {
+		return nil
+	}
+	cp := make(map[string]TaskOverrideRecord, len(src))
+	for k, v := range src {
+		cp[k] = TaskOverrideRecord{
+			SkipStepIDs: append([]string(nil), v.SkipStepIDs...),
+		}
+	}
+	return cp
+}
+
 // ExecutePlan 执行发布计划：波次间串行（前置失败自动熔断后续波次），波内按 Worker Pool 并发限流
 func ExecutePlan(ctx context.Context, plan *RunPlan) (*RunRecord, error) {
 	if plan == nil {
@@ -54,30 +75,46 @@ func ExecutePlan(ctx context.Context, plan *RunPlan) (*RunRecord, error) {
 	if maxWorkers <= 0 {
 		maxWorkers = config.DefaultMaxWorkers
 	}
+	maxPerServer := plan.MaxPerServer
+	if maxPerServer < 0 {
+		maxPerServer = config.DefaultMaxPerServer
+	}
 	runID := strings.TrimSpace(plan.RunID)
 	if runID == "" {
 		runID = NewRunID()
 	}
 
+	overridesCopy := cloneTaskOverrides(plan.Overrides)
+
 	startTime := time.Now()
 	rec := &RunRecord{
-		ID:      runID,
-		EnvID:   plan.EnvID,
-		EnvName: plan.EnvName,
-		Status:  StatusRunning,
-		Start:   startTime,
-		Nodes:   make([]NodeRecord, 0),
+		ID:        runID,
+		EnvID:     plan.EnvID,
+		EnvName:   plan.EnvName,
+		Status:    StatusRunning,
+		Start:     startTime,
+		Overrides: overridesCopy,
+		Nodes:     make([]NodeRecord, 0),
 	}
 
 	// 按阶段预先展开节点计划树，保证前端一进入监控页即可看到完整结构
 	stageNodePlans := make([][][]nodePlan, len(plan.Stages))
 	nodeIdxByKey := make(map[string]int)
+	var serverSems map[string]chan struct{}
+	if maxPerServer > 0 {
+		serverSems = make(map[string]chan struct{})
+	}
 
 	for sIdx, stage := range plan.Stages {
 		stageNodePlans[sIdx] = make([][]nodePlan, len(stage))
 		for tIdx, pt := range stage {
 			nps := buildTaskNodePlans(sIdx, pt)
 			for i := range nps {
+				if serverSems != nil && !nps[i].isLocal && nps[i].server.ID != "" {
+					if _, ok := serverSems[nps[i].server.ID]; !ok {
+						serverSems[nps[i].server.ID] = make(chan struct{}, maxPerServer)
+					}
+				}
 				baseKey := nps[i].record.NodeKey
 				finalKey := baseKey
 				if _, exists := nodeIdxByKey[finalKey]; exists {
@@ -184,7 +221,7 @@ func ExecutePlan(ctx context.Context, plan *RunPlan) (*RunRecord, error) {
 					}
 				}
 
-				// 2. 并发发布该任务绑定的各台服务器（经由全局 Worker Pool 信号量限流）
+				// 2. 并发发布该任务绑定的各台服务器（先占单机并发信号量，再占全局 Worker Pool 信号量，防止阻塞单机占满全局池）
 				var srvWG sync.WaitGroup
 				for _, sp := range srvPlans {
 					if ctx.Err() != nil {
@@ -194,6 +231,19 @@ func ExecutePlan(ctx context.Context, plan *RunPlan) (*RunRecord, error) {
 					srvWG.Add(1)
 					go func(np nodePlan) {
 						defer srvWG.Done()
+						var srvSem chan struct{}
+						if serverSems != nil && np.server.ID != "" {
+							srvSem = serverSems[np.server.ID]
+						}
+						if srvSem != nil {
+							select {
+							case srvSem <- struct{}{}:
+								defer func() { <-srvSem }()
+							case <-ctx.Done():
+								markNodeSkipped(np.record.NodeKey, "发布已中止", updateNode, emit)
+								return
+							}
+						}
 						select {
 						case sem <- struct{}{}:
 							defer func() { <-sem }()
@@ -443,9 +493,15 @@ func runSingleNode(ctx context.Context, np nodePlan, updateNode func(string, fun
 			if workDir == "" {
 				workDir = strings.TrimSpace(np.task.WorkDir)
 			}
-			err = ExecuteLocalCommandDirContext(ctx, step.Command, workDir, nil, log, func(line string) {
+			timeoutSec := step.TimeoutSec
+			if timeoutSec <= 0 {
+				timeoutSec = DefaultLocalCmdTimeoutSec
+			}
+			stepCtx, stepCancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+			err = ExecuteLocalCommandDirContext(stepCtx, step.Command, workDir, nil, log, func(line string) {
 				stepLog("info", line)
 			})
+			stepCancel()
 
 		case config.StepUpload:
 			var up *SFTPUploader
@@ -477,18 +533,43 @@ func runSingleNode(ctx context.Context, np nodePlan, updateNode func(string, fun
 			var c *SSHClient
 			c, err = ensureSSH()
 			if err == nil {
-				err = c.ExecuteRemoteCommandContext(ctx, step.Command, func(line string) {
+				timeoutSec := step.TimeoutSec
+				if timeoutSec <= 0 {
+					timeoutSec = DefaultRemoteCmdTimeoutSec
+				}
+				stepCtx, stepCancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+				err = c.ExecuteRemoteCommandWithOptions(stepCtx, step.Command, step.IsLoadProfile(), func(line string) {
 					stepLog("info", line)
 				})
+				stepCancel()
 				if err != nil && strings.TrimSpace(step.OnFailCommand) != "" && ctx.Err() == nil {
 					stepLog("warn", "步骤失败，正在执行兜底命令...")
-					fbErr := c.ExecuteRemoteCommandContext(ctx, step.OnFailCommand, func(line string) {
-						stepLog("warn", line)
-					})
-					if fbErr != nil {
-						stepLog("error", "兜底命令执行失败: "+fbErr.Error())
+					fbClient := c
+					if fbClient == nil || !fbClient.IsAlive() {
+						stepLog("warn", "SSH 连接已断开，正在重连后执行兜底命令...")
+						if uploader != nil {
+							_ = uploader.Close()
+							uploader = nil
+						}
+						if sshClient != nil {
+							_ = sshClient.Close()
+							sshClient = nil
+						}
+						fbClient, _ = ensureSSH()
+					}
+					if fbClient == nil {
+						stepLog("error", "兜底命令执行失败: 无法重建 SSH 连接")
 					} else {
-						stepLog("ok", "兜底命令执行完成")
+						fbCtx, fbCancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+						fbErr := fbClient.ExecuteRemoteCommandWithOptions(fbCtx, step.OnFailCommand, step.IsLoadProfile(), func(line string) {
+							stepLog("warn", line)
+						})
+						fbCancel()
+						if fbErr != nil {
+							stepLog("error", "兜底命令执行失败: "+fbErr.Error())
+						} else {
+							stepLog("ok", "兜底命令执行完成")
+						}
 					}
 				}
 			}
@@ -673,9 +754,17 @@ func BuildRetryPlan(cfg *config.EnvConfig, prev *RunRecord, maxWorkers int) (*Ru
 			if len(srvs) == 0 && skipLocal {
 				continue
 			}
+			var skipSet map[string]bool
+			if ov, ok := prev.Overrides[tid]; ok && len(ov.SkipStepIDs) > 0 {
+				skipSet = make(map[string]bool, len(ov.SkipStepIDs))
+				for _, sid := range ov.SkipStepIDs {
+					skipSet[sid] = true
+				}
+			}
 			pts = append(pts, PlanTask{
 				Task:          *t,
 				Servers:       srvs,
+				SkipStepIDs:   skipSet,
 				SkipLocalOnce: skipLocal,
 			})
 		}
@@ -689,10 +778,12 @@ func BuildRetryPlan(cfg *config.EnvConfig, prev *RunRecord, maxWorkers int) (*Ru
 	}
 
 	return &RunPlan{
-		RunID:      NewRunID(),
-		EnvID:      prev.EnvID,
-		EnvName:    cfg.Meta.Name,
-		Stages:     stages,
-		MaxWorkers: maxWorkers,
+		RunID:        NewRunID(),
+		EnvID:        prev.EnvID,
+		EnvName:      cfg.Meta.Name,
+		Stages:       stages,
+		MaxWorkers:   maxWorkers,
+		MaxPerServer: config.DefaultMaxPerServer,
+		Overrides:    cloneTaskOverrides(prev.Overrides),
 	}, nil
 }

@@ -731,11 +731,17 @@ function renderStepCard(st, idx) {
         <textarea class="textarea" data-st-field="command" data-idx="${idx}" placeholder="例如 mvn clean package -DskipTests">${esc(st.command || '')}</textarea>
       </div>
       <details class="step-adv">
-        <summary>更多选项（工作目录覆盖、多机执行策略）</summary>
+        <summary>更多选项（工作目录覆盖、多机执行策略、超时时间）</summary>
         <div style="margin-top:8px;display:flex;flex-direction:column;gap:8px">
-          <div class="field">
-            <label>单独指定工作目录（留空则沿用任务项目目录）</label>
-            <input class="input mono" data-st-field="workDir" data-idx="${idx}" value="${esc(st.workDir || '')}">
+          <div class="grid-2">
+            <div class="field">
+              <label>单独指定工作目录（留空则沿用任务项目目录）</label>
+              <input class="input mono" data-st-field="workDir" data-idx="${idx}" value="${esc(st.workDir || '')}">
+            </div>
+            <div class="field">
+              <label>超时时间（秒，默认 600）</label>
+              <input class="input" type="number" min="0" data-st-num="timeoutSec" data-idx="${idx}" value="${st.timeoutSec > 0 ? st.timeoutSec : ''}" placeholder="600">
+            </div>
           </div>
           <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
             <input type="checkbox" data-st-bool="runOnce" data-idx="${idx}" ${runOnce ? 'checked' : ''}>
@@ -770,19 +776,33 @@ function renderStepCard(st, idx) {
         </div>
       </details>`;
   } else if (st.type === 'remote_cmd') {
+    const loadProfile = st.loadProfile !== false;
     fieldsHTML = `
       <div class="field">
         <label>远端执行命令</label>
-        <textarea class="textarea" data-st-field="command" data-idx="${idx}" placeholder="例如 cd /opt/apps && nohup java -jar app.jar > app.log 2>&1 &">${esc(st.command || '')}</textarea>
+        <textarea class="textarea" data-st-field="command" data-idx="${idx}" placeholder="例如 cd /opt/apps && nohup java -jar app.jar </dev/null > app.log 2>&1 &">${esc(st.command || '')}</textarea>
       </div>
       <div class="snippet-row">
         <span class="field-hint">常用片段：</span>
         ${REMOTE_SNIPPETS.map((sn, sIdx) => `<button type="button" class="snippet-btn" data-snippet="${sIdx}" data-idx="${idx}">${esc(sn.label)}</button>`).join('')}
       </div>
       <details class="step-adv">
-        <summary>失败兜底命令（可选）</summary>
-        <div class="field" style="margin-top:8px">
-          <input class="input mono" data-st-field="onFailCommand" data-idx="${idx}" value="${esc(st.onFailCommand || '')}" placeholder="当上面命令执行失败时自动触发的补救命令">
+        <summary>更多选项（登录环境加载、超时时间、失败兜底）</summary>
+        <div style="margin-top:8px;display:flex;flex-direction:column;gap:8px">
+          <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
+            <input type="checkbox" data-st-bool="loadProfile" data-idx="${idx}" ${loadProfile ? 'checked' : ''}>
+            执行前自动加载登录环境（/etc/profile 与 ~/.bash_profile，默认开启）
+          </label>
+          <div class="grid-2">
+            <div class="field">
+              <label>超时时间（秒，默认 300）</label>
+              <input class="input" type="number" min="0" data-st-num="timeoutSec" data-idx="${idx}" value="${st.timeoutSec > 0 ? st.timeoutSec : ''}" placeholder="300">
+            </div>
+            <div class="field">
+              <label>失败兜底命令（可选）</label>
+              <input class="input mono" data-st-field="onFailCommand" data-idx="${idx}" value="${esc(st.onFailCommand || '')}" placeholder="上面命令失败时自动触发的补救命令">
+            </div>
+          </div>
         </div>
       </details>`;
   } else if (st.type === 'health_check') {
@@ -916,6 +936,11 @@ function bindStepListEvents(body, getTarget, hooks, rerender) {
     el.oninput = () => {
       const target = getTarget();
       if (!target || !target.steps || !target.steps[idx]) return;
+      if (el.value.trim() === '') {
+        delete target.steps[idx][key];
+        onField();
+        return;
+      }
       const n = parseInt(el.value, 10);
       if (!isNaN(n)) {
         target.steps[idx][key] = n;

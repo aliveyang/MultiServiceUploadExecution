@@ -82,9 +82,10 @@ const state = {
 };
 
 let autoSaveTimer = null;
-let pendingSaveTask = null;
+let pendingSaveItem = null;
 let autoSaveSeq = 0;
 let inFlightSavePromise = null;
+let queuedSaveAfterFlight = null;
 
 function setSaveStatus(status) {
   state.saveStatus = status;
@@ -108,60 +109,87 @@ function mergeSavedConfigInPlace(saved) {
   }
 }
 
-// 即时防抖自动保存（450ms），锁定目标环境 ID 并通过序号防覆盖正在编辑的对象引用
+async function executeSerializedSave(targetEnv, seq, snapshot) {
+  if (inFlightSavePromise) {
+    queuedSaveAfterFlight = { targetEnv, seq, snapshot };
+    return inFlightSavePromise;
+  }
+
+  const runLoop = async (envId, curSeq, curSnap) => {
+    let curEnv = envId;
+    let s = curSeq;
+    let snap = curSnap;
+    while (true) {
+      try {
+        const saved = await API.saveEnv(snap, curEnv);
+        if (state.activeEnv === curEnv && s === autoSaveSeq && !queuedSaveAfterFlight) {
+          mergeSavedConfigInPlace(saved);
+          setSaveStatus('saved');
+          if (typeof refreshSidebarCounts === 'function') refreshSidebarCounts();
+        }
+      } catch (e) {
+        if (state.activeEnv === curEnv && s === autoSaveSeq && !queuedSaveAfterFlight) {
+          setSaveStatus('error');
+          if (e.status === 409) {
+            toast('部署执行中，暂不允许保存配置修改', 'err');
+          } else {
+            toast('自动保存失败：' + e.message, 'err');
+          }
+        }
+      }
+      if (!queuedSaveAfterFlight) break;
+      const next = queuedSaveAfterFlight;
+      queuedSaveAfterFlight = null;
+      curEnv = next.targetEnv;
+      s = next.seq;
+      snap = next.snapshot;
+    }
+  };
+
+  const p = runLoop(targetEnv, seq, snapshot).finally(() => {
+    if (inFlightSavePromise === p) inFlightSavePromise = null;
+  });
+  inFlightSavePromise = p;
+  return p;
+}
+
+// 即时防抖自动保存（450ms），锁定入队快照并严格串行排队防止并发/切环境乱序覆盖
 function scheduleAutoSave(immediate) {
   if (!state.config) return Promise.resolve();
   const targetEnv = state.activeEnv;
   const seq = ++autoSaveSeq;
+  const snapshot = JSON.parse(JSON.stringify(state.config));
   setSaveStatus('saving');
   clearTimeout(autoSaveTimer);
 
-  const runSave = async () => {
-    autoSaveTimer = null;
-    const p = API.saveEnv(state.config, targetEnv);
-    inFlightSavePromise = p;
-    try {
-      const saved = await p;
-      if (state.activeEnv === targetEnv && seq === autoSaveSeq) {
-        mergeSavedConfigInPlace(saved);
-        setSaveStatus('saved');
-        if (typeof refreshSidebarCounts === 'function') refreshSidebarCounts();
-      }
-    } catch (e) {
-      if (state.activeEnv === targetEnv && seq === autoSaveSeq) {
-        setSaveStatus('error');
-        toast('自动保存失败：' + e.message, 'err');
-      }
-    } finally {
-      if (inFlightSavePromise === p) inFlightSavePromise = null;
-    }
-  };
-
   if (immediate) {
-    pendingSaveTask = null;
-    return runSave();
+    autoSaveTimer = null;
+    pendingSaveItem = null;
+    return executeSerializedSave(targetEnv, seq, snapshot);
   }
-  pendingSaveTask = runSave;
+  pendingSaveItem = { targetEnv, seq, snapshot };
   autoSaveTimer = setTimeout(() => {
-    const fn = pendingSaveTask;
-    pendingSaveTask = null;
-    if (fn) fn();
+    autoSaveTimer = null;
+    const item = pendingSaveItem;
+    pendingSaveItem = null;
+    if (item) executeSerializedSave(item.targetEnv, item.seq, item.snapshot);
   }, 450);
   return Promise.resolve();
 }
 
 async function flushAutoSave() {
-  if (inFlightSavePromise) {
-    try { await inFlightSavePromise; } catch (_) {}
-  }
-  if (autoSaveTimer) {
-    clearTimeout(autoSaveTimer);
-    autoSaveTimer = null;
-    const fn = pendingSaveTask;
-    pendingSaveTask = null;
-    if (fn) await fn();
-  }
-  if (inFlightSavePromise) {
-    try { await inFlightSavePromise; } catch (_) {}
+  while (autoSaveTimer || inFlightSavePromise) {
+    if (autoSaveTimer) {
+      clearTimeout(autoSaveTimer);
+      autoSaveTimer = null;
+      const item = pendingSaveItem;
+      pendingSaveItem = null;
+      if (item) {
+        await executeSerializedSave(item.targetEnv, item.seq, item.snapshot);
+      }
+    }
+    if (inFlightSavePromise) {
+      try { await inFlightSavePromise; } catch (_) {}
+    }
   }
 }

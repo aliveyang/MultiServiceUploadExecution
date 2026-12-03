@@ -58,19 +58,25 @@ type NodeRecord struct {
 	Steps        []StepRecord `json:"steps"`
 }
 
+// TaskOverrideRecord 单次运行中针对任务的临时覆盖记录（用于重试保留跳过步骤）
+type TaskOverrideRecord struct {
+	SkipStepIDs []string `json:"skipStepIds,omitempty"`
+}
+
 // RunRecord 单次发布的完整结构化记录（用于实时观测与历史回看）
 type RunRecord struct {
-	ID           string       `json:"id"`
-	EnvID        string       `json:"envId"`
-	EnvName      string       `json:"envName"`
-	Status       string       `json:"status"`
-	Start        time.Time    `json:"start"`
-	End          time.Time    `json:"end,omitempty"`
-	DurationMs   int64        `json:"durationMs,omitempty"`
-	TotalNodes   int          `json:"totalNodes"`
-	SuccessNodes int          `json:"successNodes"`
-	FailedNodes  int          `json:"failedNodes"`
-	Nodes        []NodeRecord `json:"nodes"`
+	ID           string                        `json:"id"`
+	EnvID        string                        `json:"envId"`
+	EnvName      string                        `json:"envName"`
+	Status       string                        `json:"status"`
+	Start        time.Time                     `json:"start"`
+	End          time.Time                     `json:"end,omitempty"`
+	DurationMs   int64                         `json:"durationMs,omitempty"`
+	TotalNodes   int                           `json:"totalNodes"`
+	SuccessNodes int                           `json:"successNodes"`
+	FailedNodes  int                           `json:"failedNodes"`
+	Overrides    map[string]TaskOverrideRecord `json:"overrides,omitempty"`
+	Nodes        []NodeRecord                  `json:"nodes"`
 }
 
 // Clone 返回 RunRecord 的深拷贝副本
@@ -79,6 +85,14 @@ func (r *RunRecord) Clone() *RunRecord {
 		return nil
 	}
 	cp := *r
+	if r.Overrides != nil {
+		cp.Overrides = make(map[string]TaskOverrideRecord, len(r.Overrides))
+		for k, v := range r.Overrides {
+			cp.Overrides[k] = TaskOverrideRecord{
+				SkipStepIDs: append([]string(nil), v.SkipStepIDs...),
+			}
+		}
+	}
 	cp.Nodes = make([]NodeRecord, len(r.Nodes))
 	for i := range r.Nodes {
 		cp.Nodes[i] = r.Nodes[i]

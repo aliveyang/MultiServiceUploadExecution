@@ -26,15 +26,19 @@ import (
 )
 
 type mockSSHServer struct {
-	addr        string
-	host        string
-	port        int
-	rootDir     string
-	fingerprint string
-	mu          sync.Mutex
-	cmds        []string
-	listener    net.Listener
-	failCmd     string
+	addr              string
+	host              string
+	port              int
+	rootDir           string
+	fingerprint       string
+	mu                sync.Mutex
+	cmds              []string
+	listener          net.Listener
+	failCmd           string
+	rejectForwarding  bool
+	execDelay         time.Duration
+	activeExec        atomic.Int32
+	maxConcurrentExec atomic.Int32
 }
 
 func startMockSSHServer(t *testing.T) *mockSSHServer {
@@ -103,6 +107,13 @@ func (m *mockSSHServer) handleConn(nConn net.Conn, cfg *ssh.ServerConfig) {
 			go m.handleSession(ch, requests)
 		case "direct-tcpip":
 			// 支持 SSH 隧道端口与 HTTP 健康检查探测
+			m.mu.Lock()
+			rejectFwd := m.rejectForwarding
+			m.mu.Unlock()
+			if rejectFwd {
+				_ = newChan.Reject(ssh.Prohibited, "administratively prohibited")
+				continue
+			}
 			var payload struct {
 				DestHost string
 				DestPort uint32
@@ -148,7 +159,20 @@ func (m *mockSSHServer) handleSession(ch ssh.Channel, requests <-chan *ssh.Reque
 			m.mu.Lock()
 			m.cmds = append(m.cmds, cmd)
 			failCmd := m.failCmd
+			delay := m.execDelay
 			m.mu.Unlock()
+
+			cur := m.activeExec.Add(1)
+			for {
+				prevMax := m.maxConcurrentExec.Load()
+				if cur <= prevMax || m.maxConcurrentExec.CompareAndSwap(prevMax, cur) {
+					break
+				}
+			}
+			if delay > 0 {
+				time.Sleep(delay)
+			}
+			m.activeExec.Add(-1)
 
 			exitCode := uint32(0)
 			if failCmd != "" && strings.Contains(cmd, failCmd) {
@@ -462,5 +486,250 @@ func TestBuildRetryPlanPreservesStagesAndOverrides(t *testing.T) {
 	}
 	if plan.Stages[1][0].Task.ID != "t2" || len(plan.Stages[1][0].Servers) != 1 || plan.Stages[1][0].Servers[0].ID != "srv-1" {
 		t.Fatalf("expected stage 1 to preserve t2 on srv-1, got %+v", plan.Stages[1][0])
+	}
+}
+
+func TestPerServerConcurrencyLimitAndOverridesRetry(t *testing.T) {
+	mock := startMockSSHServer(t)
+	mock.execDelay = 80 * time.Millisecond
+
+	srv1 := config.ServerConfig{
+		ID: "srv-1", Name: "单机1", Host: mock.host, Port: mock.port,
+		Username: "tester", AuthType: "password", Password: "secret", HostKeyFingerprint: mock.fingerprint,
+	}
+
+	makeTask := func(id string) config.TaskConfig {
+		return config.TaskConfig{
+			ID: id, Name: id, ServerIDs: []string{"srv-1"},
+			Steps: []config.StepConfig{
+				{ID: "st-run", Type: config.StepRemoteCmd, Name: "执行", Command: "echo " + id},
+			},
+		}
+	}
+
+	plan := &RunPlan{
+		RunID:        "run-per-srv",
+		EnvID:        "test",
+		EnvName:      "测试",
+		MaxWorkers:   10,
+		MaxPerServer: 1,
+		Overrides: map[string]TaskOverrideRecord{
+			"t1": {SkipStepIDs: []string{"st-skip"}},
+		},
+		Stages: [][]PlanTask{
+			{
+				{Task: makeTask("t1"), Servers: []config.ServerConfig{srv1}},
+				{Task: makeTask("t2"), Servers: []config.ServerConfig{srv1}},
+				{Task: makeTask("t3"), Servers: []config.ServerConfig{srv1}},
+			},
+		},
+	}
+
+	rec, err := ExecutePlan(context.Background(), plan)
+	if err != nil {
+		t.Fatalf("ExecutePlan failed: %v", err)
+	}
+	if rec.Status != StatusSuccess {
+		t.Fatalf("expected success, got %s", rec.Status)
+	}
+	if peak := mock.maxConcurrentExec.Load(); peak != 1 {
+		t.Fatalf("expected MaxPerServer=1 to limit concurrent execs on same server to 1, got peak=%d", peak)
+	}
+
+	// 验证 BuildRetryPlan 保留 SkipStepIDs 覆盖
+	rec.Nodes[0].Status = StatusFailed
+	envCfg := &config.EnvConfig{
+		Meta:    config.EnvMeta{Name: "测试"},
+		Servers: []config.ServerConfig{srv1},
+		Tasks: []config.TaskConfig{{
+			ID: "t1", Name: "t1", ServerIDs: []string{"srv-1"},
+			Steps: []config.StepConfig{
+				{ID: "st-skip", Type: config.StepRemoteCmd, Command: "skip-me"},
+				{ID: "st-run", Type: config.StepRemoteCmd, Command: "echo ok"},
+			},
+		}},
+	}
+	retryPlan, err := BuildRetryPlan(envCfg, rec, 4)
+	if err != nil {
+		t.Fatalf("BuildRetryPlan failed: %v", err)
+	}
+	if !retryPlan.Stages[0][0].SkipStepIDs["st-skip"] {
+		t.Fatalf("expected BuildRetryPlan to preserve skipped step IDs, got %+v", retryPlan.Stages[0][0].SkipStepIDs)
+	}
+}
+
+func TestSFTPAtomicReplaceAndScriptPermissions(t *testing.T) {
+	mock := startMockSSHServer(t)
+	srvCfg := config.ServerConfig{
+		ID: "srv-1", Name: "Mock", Host: mock.host, Port: mock.port,
+		Username: "tester", AuthType: "password", Password: "secret", HostKeyFingerprint: mock.fingerprint,
+	}
+
+	client, err := NewSSHClientContext(context.Background(), srvCfg, nil)
+	if err != nil {
+		t.Fatalf("NewSSHClientContext failed: %v", err)
+	}
+	defer client.Close()
+
+	uploader, err := NewSFTPUploader(client, nil)
+	if err != nil {
+		t.Fatalf("NewSFTPUploader failed: %v", err)
+	}
+	defer uploader.Close()
+
+	workDir := t.TempDir()
+	localSh := filepath.Join(workDir, "start.sh")
+	if err := os.WriteFile(localSh, []byte("#!/bin/sh\necho ok\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = uploader.UploadStepContext(context.Background(), UploadStepOptions{
+		LocalPath:  localSh,
+		RemotePath: "opt/scripts/start.sh",
+	})
+	if err != nil {
+		t.Fatalf("UploadStepContext failed: %v", err)
+	}
+
+	// 验证临时文件已清理，目标文件存在
+	entries, err := os.ReadDir(filepath.Join(mock.rootDir, "opt", "scripts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".easydeploy.tmp.") {
+			t.Fatalf("unexpected leftover temp file: %s", e.Name())
+		}
+	}
+	if perm := resolveRemoteFilePerm("opt/scripts/start.sh", 0644, 0, false); perm != 0755 {
+		t.Fatalf("expected new .sh file perm 0755, got %o", perm)
+	}
+	if perm := resolveRemoteFilePerm("opt/apps/app.jar", 0644, 0750, true); perm != 0750 {
+		t.Fatalf("expected existing remote perm 0750 preserved, got %o", perm)
+	}
+}
+
+func TestHealthCheckFallbacksWhenTunnelProhibited(t *testing.T) {
+	mock := startMockSSHServer(t)
+	mock.rejectForwarding = true
+	// 确保不会因 mock exec 默认返回 0 而误通过远端命令兜底
+	mock.failCmd = "/dev/tcp"
+
+	srvCfg := config.ServerConfig{
+		ID: "srv-1", Name: "NoFwd", Host: mock.host, Port: mock.port,
+		Username: "tester", AuthType: "password", Password: "secret", HostKeyFingerprint: mock.fingerprint,
+	}
+	client, err := NewSSHClientContext(context.Background(), srvCfg, nil)
+	if err != nil {
+		t.Fatalf("NewSSHClientContext failed: %v", err)
+	}
+	defer client.Close()
+
+	if !isTunnelFallbackReason(fmt.Errorf("ssh: rejected: administratively prohibited")) {
+		t.Fatal("expected prohibited error to be recognized as tunnel fallback reason")
+	}
+
+	allLn, lErr := net.Listen("tcp", "0.0.0.0:0")
+	if lErr != nil {
+		t.Skipf("listen 0.0.0.0 failed: %v", lErr)
+	}
+	defer allLn.Close()
+	go func() {
+		for {
+			c, acErr := allLn.Accept()
+			if acErr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	_, pStr, _ := net.SplitHostPort(allLn.Addr().String())
+	allPort, _ := strconv.Atoi(pStr)
+
+	var reachableHost string
+	if addrs, aErr := net.InterfaceAddrs(); aErr == nil {
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok || ipNet.IP.IsLoopback() || ipNet.IP.To4() == nil {
+				continue
+			}
+			cand := ipNet.IP.String()
+			if probeConn, dErr := net.DialTimeout("tcp", net.JoinHostPort(cand, pStr), 300*time.Millisecond); dErr == nil {
+				_ = probeConn.Close()
+				reachableHost = cand
+				break
+			}
+		}
+	}
+	if reachableHost == "" {
+		t.Skip("no directly reachable non-loopback IPv4 address available")
+	}
+
+	checkSrv := srvCfg
+	checkSrv.Host = reachableHost
+	var logs []string
+	err = RunHealthCheck(context.Background(), client, checkSrv, config.StepConfig{
+		CheckMode:   "tcp",
+		CheckPort:   allPort,
+		TimeoutSec:  5,
+		IntervalSec: 1,
+	}, func(l string) { logs = append(logs, l) })
+	if err != nil {
+		t.Fatalf("expected direct fallback health check to succeed when tunnel prohibited, got %v (logs=%v)", err, logs)
+	}
+	if !strings.Contains(strings.Join(logs, "\n"), "直连兜底") {
+		t.Fatalf("expected logs to record direct fallback channel, got %v", logs)
+	}
+
+	// 2. 验证 HTTP 直连兜底（tunnel prohibited -> 直连 server.Host HTTP 接口）
+	httpLn, hErr := net.Listen("tcp", "0.0.0.0:0")
+	if hErr == nil {
+		httpSrv := &httptest.Server{
+			Listener: httpLn,
+			Config: &http.Server{
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte("OK"))
+				}),
+			},
+		}
+		httpSrv.Start()
+		defer httpSrv.Close()
+		_, hpStr, _ := net.SplitHostPort(httpLn.Addr().String())
+		var httpLogs []string
+		err = RunHealthCheck(context.Background(), client, checkSrv, config.StepConfig{
+			CheckMode:   "http",
+			CheckURL:    fmt.Sprintf("http://127.0.0.1:%s/health", hpStr),
+			TimeoutSec:  5,
+			IntervalSec: 1,
+		}, func(l string) { httpLogs = append(httpLogs, l) })
+		if err != nil {
+			t.Fatalf("expected HTTP direct fallback to succeed when tunnel prohibited, got %v (logs=%v)", err, httpLogs)
+		}
+		if !strings.Contains(strings.Join(httpLogs, "\n"), "直连兜底") {
+			t.Fatalf("expected HTTP logs to record direct fallback channel, got %v", httpLogs)
+		}
+	}
+
+	// 3. 验证当隧道被禁且直连也不可达时，走远端命令兜底并在失败时暴露兜底错误
+	mock.mu.Lock()
+	mock.failCmd = ""
+	mock.mu.Unlock()
+	closedLn, _ := net.Listen("tcp", "127.0.0.1:0")
+	_, closedPortStr, _ := net.SplitHostPort(closedLn.Addr().String())
+	closedPort, _ := strconv.Atoi(closedPortStr)
+	_ = closedLn.Close()
+	var remoteLogs []string
+	err = RunHealthCheck(context.Background(), client, srvCfg, config.StepConfig{
+		CheckMode:   "tcp",
+		CheckPort:   closedPort,
+		TimeoutSec:  5,
+		IntervalSec: 1,
+	}, func(l string) { remoteLogs = append(remoteLogs, l) })
+	if err != nil {
+		t.Fatalf("expected remote probe fallback to succeed, got %v", err)
+	}
+	if !strings.Contains(strings.Join(remoteLogs, "\n"), "远端命令兜底") {
+		t.Fatalf("expected logs to record remote probe fallback, got %v", remoteLogs)
 	}
 }
