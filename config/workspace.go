@@ -23,7 +23,8 @@ var (
 
 	// reservedEnvIDs 保留文件名，禁止作为环境 ID
 	reservedEnvIDs = map[string]bool{
-		"settings": true,
+		"settings":  true,
+		"templates": true,
 	}
 )
 
@@ -68,7 +69,7 @@ func GetEnvPath(wsDir, id string) (string, error) {
 		id = DefaultEnvID
 	}
 	if !IsValidEnvID(id) {
-		return "", fmt.Errorf("非法的环境标识 %q（仅允许字母开头，含字母、数字、短横线或下划线）", id)
+		return "", fmt.Errorf("非法的环境标识 %q（仅允许字母数字开头，含字母、数字、短横线或下划线）", id)
 	}
 	return filepath.Join(wsDir, id+".json"), nil
 }
@@ -110,7 +111,7 @@ func ListEnvs(wsDir string) ([]EnvSummary, error) {
 			continue
 		}
 		name := entry.Name()
-		if strings.HasPrefix(name, ".") || strings.EqualFold(name, SettingsFileName) {
+		if strings.HasPrefix(name, ".") || strings.EqualFold(name, SettingsFileName) || strings.EqualFold(name, TemplatesFileName) {
 			continue
 		}
 		if strings.ToLower(filepath.Ext(name)) != ".json" {
@@ -191,11 +192,7 @@ func CreateEnv(wsDir, id, name, level, cloneFromID string, clearServers bool) (*
 		if err != nil {
 			return nil, fmt.Errorf("读取源环境 %q 失败: %w", fromID, err)
 		}
-		cp, err := cloneEnvConfig(src)
-		if err != nil {
-			return nil, err
-		}
-		cfg = cp
+		cfg = cloneEnvConfig(src)
 		if clearServers {
 			cfg.Servers = []ServerConfig{}
 			for i := range cfg.Tasks {

@@ -7,17 +7,18 @@ cd "$(dirname "$0")"
 
 export DEPLOY_DEV=1
 export DEPLOY_NO_OPEN=1
+export DEPLOY_NO_TRAY=1
 BIN="deploy-dev.exe"
 
 src_mtime() {
   {
-    find main.go config deployer logger web -name '*.go' -printf '%T@\n' 2>/dev/null
+    find main.go config deployer logger tray web -name '*.go' -printf '%T@\n' 2>/dev/null
     stat -c '%Y' go.mod go.sum 2>/dev/null
   } | sort -nr | head -n1
 }
 
 build() {
-  CGO_ENABLED=0 go build -o "$BIN" main.go
+  CGO_ENABLED=0 go build -o "${BIN}.new" .
 }
 
 PID=""
@@ -27,7 +28,7 @@ cleanup() {
     sleep 0.3
     kill -9 "$PID" 2>/dev/null || true
   fi
-  rm -f "$BIN"
+  rm -f "$BIN" "${BIN}.new"
 }
 trap cleanup EXIT INT TERM
 
@@ -52,6 +53,7 @@ while true; do
         kill -9 "$PID" 2>/dev/null || true
         wait "$PID" 2>/dev/null
       fi
+      mv -f "${BIN}.new" "$BIN"
       echo "[dev] 启动服务: $BIN ${ARGS[*]}"
       "./$BIN" "${ARGS[@]}" &
       PID=$!

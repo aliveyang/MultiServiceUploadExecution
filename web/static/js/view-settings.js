@@ -70,8 +70,9 @@ function renderSettingsView(root) {
         <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
           <input type="checkbox" id="stAutoOpen" ${st.autoOpenBrowser ? 'checked' : ''}> 启动时自动打开浏览器
         </label>
-        <div style="display:flex;align-items:center;gap:12px">
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
           <button class="btn btn-primary" id="stSaveBtn">保存运行参数</button>
+          ${st.listenAddrRestart ? '<span class="badge badge-warn">监听地址已修改，重启发布台后生效</span>' : ''}
           <span class="field-hint">系统安全红线恒定生效：高危远端系统目录清理/备份拦截 + 本地回环 CSRF 防护</span>
         </div>
       </div>
@@ -153,6 +154,7 @@ function renderSettingsView(root) {
           const parsed = JSON.parse(String(reader.result || '{}'));
           const ok = await confirmDialog('导入确认', `确定将「${f.name}」导入并覆盖当前环境（未包含的密码需稍后补填）？`, '确认导入', false);
           if (!ok) return;
+          await flushAutoSave();
           state.config = await API.importEnv(parsed, state.activeEnv);
           await reloadEnvListAndConfig();
           toast('配置导入成功，如需补填密码请前往服务器池', 'ok');
@@ -172,6 +174,7 @@ function renderSettingsView(root) {
         theme: state.theme
       });
       state.settings = await API.settings();
+      renderCurrentView();
       toast(res.restartRequired ? '设置已保存（监听地址重启后生效）' : '运行参数已保存', 'ok');
     } catch (e) { toast(e.message, 'err'); }
   };

@@ -36,11 +36,11 @@ const API = {
   importEnv: (cfg, env) => API.req('POST', '/api/env/import' + (env ? '?env=' + encodeURIComponent(env) : ''), cfg),
 
   testServer: (server, env) => API.req('POST', '/api/servers/test' + (env ? '?env=' + encodeURIComponent(env) : ''), { server }),
-  keys: env => API.req('GET', '/api/keys' + (env ? '?env=' + encodeURIComponent(env) : '')),
-  importKey: (payload, env) => API.req('POST', '/api/keys' + (env ? '?env=' + encodeURIComponent(env) : ''), payload),
-  deleteKey: (id, env) => API.req('DELETE', '/api/keys?id=' + encodeURIComponent(id) + (env ? '&env=' + encodeURIComponent(env) : '')),
 
-  detectProject: path => API.req('POST', '/api/project/detect', { path }),
+  templates: () => API.req('GET', '/api/templates'),
+  saveTemplates: templates => API.req('PUT', '/api/templates', { templates }),
+  resetTemplates: () => API.req('POST', '/api/templates/reset', {}),
+
   pickPath: mode => API.req('POST', '/api/system/pick-path?mode=' + encodeURIComponent(mode || 'folder'), {}),
 
   deploy: payload => API.req('POST', '/api/deploy', payload),
@@ -60,7 +60,7 @@ const state = {
   envs: [],
   activeEnv: 'default',
   config: null,
-  keys: [],
+  templates: [],
   settings: null,
   theme: 'light',
   saveStatus: 'saved', // saved | saving | error
@@ -74,12 +74,17 @@ const state = {
   viewingHistory: false,
   selectedNodeKey: '__all__',
   selectedStepId: '',
+  logFilter: 'all', // all | error
+  logQuery: '',
+  taskQuery: '',
   es: null,
   esConnected: false
 };
 
 let autoSaveTimer = null;
 let pendingSaveTask = null;
+let autoSaveSeq = 0;
+let inFlightSavePromise = null;
 
 function setSaveStatus(status) {
   state.saveStatus = status;
@@ -89,34 +94,52 @@ function setSaveStatus(status) {
   el.textContent = status === 'saving' ? '正在保存…' : status === 'error' ? '保存失败' : '已自动保存';
 }
 
-// 即时防抖自动保存（450ms），锁定目标环境 ID 避免切换环境时跨环境串写
+function mergeSavedConfigInPlace(saved) {
+  if (!state.config || !saved) return;
+  state.config.meta = saved.meta;
+  if (Array.isArray(saved.servers) && Array.isArray(state.config.servers)) {
+    const savedMap = new Map(saved.servers.map(s => [s.id, s]));
+    state.config.servers.forEach(localSrv => {
+      const sv = savedMap.get(localSrv.id);
+      if (!sv) return;
+      if (sv.password === '******' && localSrv.password) localSrv.password = '******';
+      if (sv.passphrase === '******' && localSrv.passphrase) localSrv.passphrase = '******';
+    });
+  }
+}
+
+// 即时防抖自动保存（450ms），锁定目标环境 ID 并通过序号防覆盖正在编辑的对象引用
 function scheduleAutoSave(immediate) {
-  if (!state.config) return;
+  if (!state.config) return Promise.resolve();
   const targetEnv = state.activeEnv;
-  const snapshot = state.config;
+  const seq = ++autoSaveSeq;
   setSaveStatus('saving');
   clearTimeout(autoSaveTimer);
 
   const runSave = async () => {
     autoSaveTimer = null;
+    const p = API.saveEnv(state.config, targetEnv);
+    inFlightSavePromise = p;
     try {
-      const saved = await API.saveEnv(snapshot, targetEnv);
-      if (state.activeEnv === targetEnv) {
-        state.config = saved;
+      const saved = await p;
+      if (state.activeEnv === targetEnv && seq === autoSaveSeq) {
+        mergeSavedConfigInPlace(saved);
         setSaveStatus('saved');
         if (typeof refreshSidebarCounts === 'function') refreshSidebarCounts();
       }
     } catch (e) {
-      if (state.activeEnv === targetEnv) {
+      if (state.activeEnv === targetEnv && seq === autoSaveSeq) {
         setSaveStatus('error');
         toast('自动保存失败：' + e.message, 'err');
       }
+    } finally {
+      if (inFlightSavePromise === p) inFlightSavePromise = null;
     }
   };
 
   if (immediate) {
-    pendingSaveTask = runSave;
-    return runSave().finally(() => { pendingSaveTask = null; });
+    pendingSaveTask = null;
+    return runSave();
   }
   pendingSaveTask = runSave;
   autoSaveTimer = setTimeout(() => {
@@ -124,14 +147,21 @@ function scheduleAutoSave(immediate) {
     pendingSaveTask = null;
     if (fn) fn();
   }, 450);
+  return Promise.resolve();
 }
 
 async function flushAutoSave() {
+  if (inFlightSavePromise) {
+    try { await inFlightSavePromise; } catch (_) {}
+  }
   if (autoSaveTimer) {
     clearTimeout(autoSaveTimer);
     autoSaveTimer = null;
     const fn = pendingSaveTask;
     pendingSaveTask = null;
     if (fn) await fn();
+  }
+  if (inFlightSavePromise) {
+    try { await inFlightSavePromise; } catch (_) {}
   }
 }

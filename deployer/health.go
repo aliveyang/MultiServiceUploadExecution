@@ -49,11 +49,19 @@ func RunHealthCheck(ctx context.Context, sshClient *SSHClient, server config.Ser
 		if targetDesc == "" {
 			return fmt.Errorf("HTTP 健康检查未填写检查地址 (checkURL)")
 		}
+		u, err := url.Parse(targetDesc)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
+			return fmt.Errorf("HTTP 健康检查地址格式无效: %q", targetDesc)
+		}
 	} else {
 		if step.CheckPort <= 0 || step.CheckPort > 65535 {
 			return fmt.Errorf("TCP 端口探测未填写有效端口号 (checkPort=%d)", step.CheckPort)
 		}
-		targetDesc = fmt.Sprintf("127.0.0.1:%d", step.CheckPort)
+		probeHost := "127.0.0.1"
+		if sshClient == nil && strings.TrimSpace(server.Host) != "" {
+			probeHost = server.Host
+		}
+		targetDesc = net.JoinHostPort(probeHost, fmt.Sprintf("%d", step.CheckPort))
 	}
 
 	emit(fmt.Sprintf("开始健康检查（%s -> %s，超时 %ds，间隔 %ds）...", strings.ToUpper(mode), targetDesc, timeoutSec, intervalSec))
@@ -74,7 +82,7 @@ func RunHealthCheck(ctx context.Context, sshClient *SSHClient, server config.Ser
 
 		var err error
 		if mode == "http" {
-			err = probeHTTP(checkCtx, sshClient, server, targetDesc)
+			err = probeHTTP(checkCtx, sshClient, targetDesc)
 		} else {
 			err = probeTCP(checkCtx, sshClient, server, step.CheckPort)
 		}
@@ -88,9 +96,11 @@ func RunHealthCheck(ctx context.Context, sshClient *SSHClient, server config.Ser
 			emit(fmt.Sprintf("第 %d 次探测未就绪：%v（等待 %ds 后重试）", attempt, err, intervalSec))
 		}
 
+		timer := time.NewTimer(time.Duration(intervalSec) * time.Second)
 		select {
 		case <-checkCtx.Done():
-		case <-time.After(time.Duration(intervalSec) * time.Second):
+			timer.Stop()
+		case <-timer.C:
 		}
 	}
 }
@@ -98,7 +108,9 @@ func RunHealthCheck(ctx context.Context, sshClient *SSHClient, server config.Ser
 func probeTCP(ctx context.Context, sshClient *SSHClient, server config.ServerConfig, port int) error {
 	if sshClient != nil {
 		addr := fmt.Sprintf("127.0.0.1:%d", port)
-		conn, err := dialWithContext(ctx, func() (net.Conn, error) {
+		dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		conn, err := dialWithContext(dialCtx, func() (net.Conn, error) {
 			return sshClient.Dial("tcp", addr)
 		})
 		if err != nil {
@@ -118,7 +130,7 @@ func probeTCP(ctx context.Context, sshClient *SSHClient, server config.ServerCon
 	return nil
 }
 
-func probeHTTP(ctx context.Context, sshClient *SSHClient, server config.ServerConfig, rawURL string) error {
+func probeHTTP(ctx context.Context, sshClient *SSHClient, rawURL string) error {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return fmt.Errorf("URL 格式无效: %w", err)
@@ -127,13 +139,27 @@ func probeHTTP(ctx context.Context, sshClient *SSHClient, server config.ServerCo
 	transport := &http.Transport{
 		DisableKeepAlives: true,
 	}
+	defer transport.CloseIdleConnections()
 	host := strings.ToLower(parsed.Hostname())
-	// 当目标地址指向远端本机且存在 SSH 连接时，自动经由 SSH 隧道发起探测
-	if sshClient != nil && (host == "127.0.0.1" || host == "localhost" || host == "0.0.0.0") {
+	// 当目标地址指向远端本机且存在 SSH 连接时，自动经由 SSH 隧道发起探测；直连模式亦将 0.0.0.0 归一为 127.0.0.1
+	if sshClient != nil && (host == "127.0.0.1" || host == "localhost" || host == "0.0.0.0" || host == "::1") {
 		transport.DialContext = func(dCtx context.Context, network, addr string) (net.Conn, error) {
-			return dialWithContext(dCtx, func() (net.Conn, error) {
+			if strings.HasPrefix(addr, "0.0.0.0:") {
+				addr = "127.0.0.1:" + strings.TrimPrefix(addr, "0.0.0.0:")
+			}
+			dialCtx, cancel := context.WithTimeout(dCtx, 5*time.Second)
+			defer cancel()
+			return dialWithContext(dialCtx, func() (net.Conn, error) {
 				return sshClient.Dial(network, addr)
 			})
+		}
+	} else if host == "0.0.0.0" {
+		d := net.Dialer{Timeout: 5 * time.Second}
+		transport.DialContext = func(dCtx context.Context, network, addr string) (net.Conn, error) {
+			if strings.HasPrefix(addr, "0.0.0.0:") {
+				addr = "127.0.0.1:" + strings.TrimPrefix(addr, "0.0.0.0:")
+			}
+			return d.DialContext(dCtx, network, addr)
 		}
 	}
 
@@ -163,7 +189,7 @@ func dialWithContext(ctx context.Context, dialFn func() (net.Conn, error)) (net.
 		c   net.Conn
 		err error
 	}
-	ch := make(chan res, 1)
+	ch := make(chan res)
 	go func() {
 		c, err := dialFn()
 		select {

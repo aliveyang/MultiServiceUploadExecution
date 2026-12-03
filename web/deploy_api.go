@@ -14,8 +14,8 @@ import (
 )
 
 type deployOverride struct {
-	SkipStepIDs []string `json:"skipStepIds,omitempty"`
-	ServerIDs   []string `json:"serverIds,omitempty"`
+	SkipStepIDs []string  `json:"skipStepIds,omitempty"`
+	ServerIDs   *[]string `json:"serverIds,omitempty"`
 }
 
 type deployRequest struct {
@@ -44,19 +44,25 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+
+	s.configMu.RLock()
 	cfg, err := config.LoadEnvConfig(envPath)
 	if err != nil {
+		s.configMu.RUnlock()
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
 	plan, err := buildRunPlanFromRequest(cfg, envID, req, s.effectiveMaxWorkers())
 	if err != nil {
+		s.configMu.RUnlock()
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	if err := s.startPlanAsync(plan); err != nil {
+	err = s.startPlanAsync(plan)
+	s.configMu.RUnlock()
+	if err != nil {
 		writeJSONError(w, http.StatusConflict, err.Error())
 		return
 	}
@@ -89,6 +95,10 @@ func (s *Server) handleDeployRetry(w http.ResponseWriter, r *http.Request) {
 
 	var prev *deployer.RunRecord
 	if runID := strings.TrimSpace(req.RunID); runID != "" {
+		if !runIDPattern.MatchString(runID) {
+			writeJSONError(w, http.StatusBadRequest, "无效的发布记录编号")
+			return
+		}
 		if loaded, _, err := loadRunDetail(s.workspaceDir, envID, runID); err == nil {
 			prev = loaded
 		}
@@ -96,13 +106,7 @@ func (s *Server) handleDeployRetry(w http.ResponseWriter, r *http.Request) {
 	if prev == nil {
 		s.runMu.RLock()
 		if s.currentRun != nil && s.currentRun.EnvID == envID {
-			cp := *s.currentRun
-			cp.Nodes = make([]deployer.NodeRecord, len(s.currentRun.Nodes))
-			for i := range s.currentRun.Nodes {
-				cp.Nodes[i] = s.currentRun.Nodes[i]
-				cp.Nodes[i].Steps = append([]deployer.StepRecord(nil), s.currentRun.Nodes[i].Steps...)
-			}
-			prev = &cp
+			prev = s.currentRun.Clone()
 		}
 		s.runMu.RUnlock()
 	}
@@ -116,19 +120,25 @@ func (s *Server) handleDeployRetry(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+
+	s.configMu.RLock()
 	cfg, err := config.LoadEnvConfig(envPath)
 	if err != nil {
+		s.configMu.RUnlock()
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
 	plan, err := deployer.BuildRetryPlan(cfg, prev, s.effectiveMaxWorkers())
 	if err != nil {
+		s.configMu.RUnlock()
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	if err := s.startPlanAsync(plan); err != nil {
+	err = s.startPlanAsync(plan)
+	s.configMu.RUnlock()
+	if err != nil {
 		writeJSONError(w, http.StatusConflict, err.Error())
 		return
 	}
@@ -144,8 +154,19 @@ func (s *Server) startPlanAsync(plan *deployer.RunPlan) error {
 		return fmt.Errorf("当前已有发布任务正在执行，请等待完成或先中止")
 	}
 
-	runCtx, cancel := context.WithCancel(context.Background())
 	s.deployMu.Lock()
+	select {
+	case <-s.shutdownCh:
+		s.deployMu.Unlock()
+		s.isDeploying.Store(false)
+		return fmt.Errorf("发布台正在关闭，无法启动新发布任务")
+	default:
+	}
+	parentCtx := s.baseCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	runCtx, cancel := context.WithCancel(parentCtx)
 	s.deployCancel = cancel
 	s.deployMu.Unlock()
 
@@ -154,19 +175,34 @@ func (s *Server) startPlanAsync(plan *deployer.RunPlan) error {
 	// 重置内存态当前运行缓存
 	s.runMu.Lock()
 	s.currentRun = nil
+	s.currentNodeIdx = make(map[string]int)
 	s.currentLogs = make(map[string][]deployer.StepLogPayload)
 	s.runMu.Unlock()
 
 	plan.OnEvent = func(ev deployer.RunEvent) {
 		s.recordRunEvent(ev)
 		collector.observe(ev)
-		hub.BroadcastEvent(ev.Type, ev.Payload)
+		s.hub.BroadcastEvent(ev.Type, ev.Payload)
 	}
 
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
 				logger.Error("发布任务发生异常崩溃: %v", r)
+				s.runMu.Lock()
+				var snap *deployer.RunRecord
+				if s.currentRun != nil {
+					s.currentRun.Status = deployer.StatusFailed
+					if s.currentRun.End.IsZero() {
+						s.currentRun.End = time.Now()
+						s.currentRun.DurationMs = s.currentRun.End.Sub(s.currentRun.Start).Milliseconds()
+					}
+					snap = s.currentRun.Clone()
+				}
+				s.runMu.Unlock()
+				if snap != nil {
+					s.hub.BroadcastEvent(deployer.EventRunFinished, snap)
+				}
 			}
 			s.deployMu.Lock()
 			s.deployCancel = nil
@@ -192,62 +228,67 @@ func (s *Server) recordRunEvent(ev deployer.RunEvent) {
 	switch ev.Type {
 	case deployer.EventRunStarted, deployer.EventRunFinished:
 		if rec, ok := ev.Payload.(*deployer.RunRecord); ok && rec != nil {
-			cp := *rec
-			cp.Nodes = make([]deployer.NodeRecord, len(rec.Nodes))
-			for i := range rec.Nodes {
-				cp.Nodes[i] = rec.Nodes[i]
-				cp.Nodes[i].Steps = append([]deployer.StepRecord(nil), rec.Nodes[i].Steps...)
+			cp := rec.Clone()
+			s.currentRun = cp
+			idxMap := make(map[string]int, len(cp.Nodes))
+			for i := range cp.Nodes {
+				idxMap[cp.Nodes[i].NodeKey] = i
 			}
-			s.currentRun = &cp
+			s.currentNodeIdx = idxMap
 		}
 	case deployer.EventNodeStarted:
 		if p, ok := ev.Payload.(deployer.NodeStartedPayload); ok && s.currentRun != nil {
-			for i := range s.currentRun.Nodes {
-				if s.currentRun.Nodes[i].NodeKey == p.NodeKey {
-					s.currentRun.Nodes[i].Status = deployer.StatusRunning
-					break
-				}
+			if idx, exists := s.currentNodeIdx[p.NodeKey]; exists {
+				s.currentRun.Nodes[idx].Status = deployer.StatusRunning
 			}
 		}
 	case deployer.EventStepStarted:
 		if p, ok := ev.Payload.(deployer.StepStartedPayload); ok && s.currentRun != nil {
-			for i := range s.currentRun.Nodes {
-				if s.currentRun.Nodes[i].NodeKey == p.NodeKey {
-					for j := range s.currentRun.Nodes[i].Steps {
-						if s.currentRun.Nodes[i].Steps[j].StepID == p.StepID {
-							s.currentRun.Nodes[i].Steps[j].Status = deployer.StatusRunning
-							break
-						}
+			if idx, exists := s.currentNodeIdx[p.NodeKey]; exists {
+				node := &s.currentRun.Nodes[idx]
+				for j := range node.Steps {
+					if node.Steps[j].StepID == p.StepID {
+						node.Steps[j].Status = deployer.StatusRunning
+						break
 					}
-					break
 				}
 			}
 		}
 	case deployer.EventStepFinished:
 		if p, ok := ev.Payload.(deployer.StepFinishedPayload); ok && s.currentRun != nil {
-			for i := range s.currentRun.Nodes {
-				if s.currentRun.Nodes[i].NodeKey == p.NodeKey {
-					for j := range s.currentRun.Nodes[i].Steps {
-						if s.currentRun.Nodes[i].Steps[j].StepID == p.StepID {
-							s.currentRun.Nodes[i].Steps[j].Status = p.Status
-							s.currentRun.Nodes[i].Steps[j].DurationMs = p.DurationMs
-							s.currentRun.Nodes[i].Steps[j].Error = p.Error
-							break
+			if idx, exists := s.currentNodeIdx[p.NodeKey]; exists {
+				node := &s.currentRun.Nodes[idx]
+				for j := range node.Steps {
+					if node.Steps[j].StepID == p.StepID {
+						node.Steps[j].Status = p.Status
+						node.Steps[j].DurationMs = p.DurationMs
+						node.Steps[j].Error = p.Error
+						if p.Status == deployer.StatusFailed || p.Status == deployer.StatusCanceled {
+							for k := j + 1; k < len(node.Steps); k++ {
+								if node.Steps[k].Status == deployer.StatusPending {
+									node.Steps[k].Status = deployer.StatusSkipped
+								}
+							}
 						}
+						break
 					}
-					break
 				}
 			}
 		}
 	case deployer.EventNodeFinished:
 		if p, ok := ev.Payload.(deployer.NodeFinishedPayload); ok && s.currentRun != nil {
-			for i := range s.currentRun.Nodes {
-				if s.currentRun.Nodes[i].NodeKey == p.NodeKey {
-					s.currentRun.Nodes[i].Status = p.Status
-					s.currentRun.Nodes[i].DurationMs = p.DurationMs
-					s.currentRun.Nodes[i].FailedStepID = p.FailedStepID
-					s.currentRun.Nodes[i].Error = p.Error
-					break
+			if idx, exists := s.currentNodeIdx[p.NodeKey]; exists {
+				node := &s.currentRun.Nodes[idx]
+				node.Status = p.Status
+				node.DurationMs = p.DurationMs
+				node.FailedStepID = p.FailedStepID
+				node.Error = p.Error
+				if p.Status == deployer.StatusSkipped || p.Status == deployer.StatusCanceled {
+					for k := range node.Steps {
+						if node.Steps[k].Status == deployer.StatusPending {
+							node.Steps[k].Status = deployer.StatusSkipped
+						}
+					}
 				}
 			}
 		}
@@ -278,11 +319,17 @@ func (s *Server) handleDeployCancel(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeployCurrent(w http.ResponseWriter, r *http.Request) {
 	s.runMu.RLock()
-	defer s.runMu.RUnlock()
+	runSnap := s.currentRun.Clone()
+	logsSnap := make(map[string][]deployer.StepLogPayload, len(s.currentLogs))
+	for k, v := range s.currentLogs {
+		logsSnap[k] = append([]deployer.StepLogPayload(nil), v...)
+	}
+	s.runMu.RUnlock()
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"running": s.isDeploying.Load(),
-		"run":     s.currentRun,
-		"logs":    s.currentLogs,
+		"run":     runSnap,
+		"logs":    logsSnap,
 	})
 }
 
@@ -296,25 +343,29 @@ func (s *Server) handleTestServer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	p, _ := s.resolveEnvPath(r)
-	if orig, err := config.LoadRawEnvConfig(p); err == nil && orig != nil {
-		if o := orig.FindServer(req.Server.ID); o != nil {
-			if req.Server.Password == config.SecretMask {
-				req.Server.Password = o.Password
-			}
-			if req.Server.Passphrase == config.SecretMask {
-				req.Server.Passphrase = o.Passphrase
-			}
+	s.configMu.RLock()
+	orig, err := config.LoadRawEnvConfig(p)
+	s.configMu.RUnlock()
+	tmpCfg := &config.EnvConfig{Servers: []config.ServerConfig{req.Server}}
+	if err == nil && orig != nil {
+		config.MergePreservingSecrets(orig, tmpCfg)
+	} else {
+		config.MergePreservingSecrets(nil, tmpCfg)
+		if tmpCfg.Servers[0].Password == config.SecretMask {
+			tmpCfg.Servers[0].Password = ""
+		}
+		if tmpCfg.Servers[0].Passphrase == config.SecretMask {
+			tmpCfg.Servers[0].Passphrase = ""
 		}
 	}
 
-	tmpCfg := &config.EnvConfig{Servers: []config.ServerConfig{req.Server}}
 	expanded := config.ExpandEnvVariables(tmpCfg)
 	srv := expanded.Servers[0]
 	if strings.TrimSpace(srv.Host) == "" || strings.TrimSpace(srv.Username) == "" {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "请先填写服务器地址和登录用户名"})
 		return
 	}
-	if strings.TrimSpace(srv.Password) == "" && strings.TrimSpace(srv.PrivateKeyPath) == "" {
+	if srv.Password == "" && strings.TrimSpace(srv.PrivateKeyPath) == "" {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "请先填写登录密码或选择私钥文件"})
 		return
 	}
@@ -396,16 +447,21 @@ func buildRunPlanFromRequest(cfg *config.EnvConfig, envID string, req deployRequ
 				skipSet[sid] = true
 			}
 			srvIDs := t.ServerIDs
-			if len(ov.ServerIDs) > 0 {
-				srvIDs = ov.ServerIDs
+			if ov.ServerIDs != nil {
+				srvIDs = *ov.ServerIDs
 			}
+			seenSrv := make(map[string]bool, len(srvIDs))
 			srvs := make([]config.ServerConfig, 0, len(srvIDs))
 			for _, sid := range srvIDs {
+				if seenSrv[sid] {
+					continue
+				}
+				seenSrv[sid] = true
 				srv := cfg.FindServer(sid)
 				if srv == nil {
 					return nil, fmt.Errorf("任务 %q 绑定的服务器 %q 不存在", t.Name, sid)
 				}
-				if strings.TrimSpace(srv.Password) == "" && strings.TrimSpace(srv.PrivateKeyPath) == "" {
+				if srv.Password == "" && strings.TrimSpace(srv.PrivateKeyPath) == "" {
 					return nil, fmt.Errorf("服务器 %q 尚未配置密码或私钥，请先到服务器池补填", srv.Name)
 				}
 				srvs = append(srvs, *srv)

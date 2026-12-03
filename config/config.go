@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -426,19 +427,68 @@ func normalizeCategory(cat string) string {
 	}
 }
 
-func cloneEnvConfig(cfg *EnvConfig) (*EnvConfig, error) {
+func cloneBoolPtr(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+// cloneEnvConfig 确定性手写深拷贝 EnvConfig，避免依赖 JSON 往返失败回退原指针
+func cloneEnvConfig(cfg *EnvConfig) *EnvConfig {
 	if cfg == nil {
-		return nil, nil
+		return nil
 	}
-	data, err := json.Marshal(cfg)
-	if err != nil {
-		return nil, err
+	cp := &EnvConfig{
+		Version: cfg.Version,
+		Meta:    cfg.Meta,
+		Servers: make([]ServerConfig, len(cfg.Servers)),
+		Tasks:   make([]TaskConfig, len(cfg.Tasks)),
+		Presets: make([]PresetConfig, len(cfg.Presets)),
 	}
-	var copyCfg EnvConfig
-	if err := json.Unmarshal(data, &copyCfg); err != nil {
-		return nil, err
+	copy(cp.Servers, cfg.Servers)
+	for i := range cfg.Tasks {
+		srcT := cfg.Tasks[i]
+		dstT := srcT
+		if srcT.ServerIDs != nil {
+			dstT.ServerIDs = make([]string, len(srcT.ServerIDs))
+			copy(dstT.ServerIDs, srcT.ServerIDs)
+		}
+		if srcT.Steps != nil {
+			dstT.Steps = make([]StepConfig, len(srcT.Steps))
+			for j := range srcT.Steps {
+				srcSt := srcT.Steps[j]
+				dstSt := srcSt
+				dstSt.Enabled = cloneBoolPtr(srcSt.Enabled)
+				dstSt.RunOnce = cloneBoolPtr(srcSt.RunOnce)
+				if srcSt.Exclude != nil {
+					dstSt.Exclude = make([]string, len(srcSt.Exclude))
+					copy(dstSt.Exclude, srcSt.Exclude)
+				}
+				dstT.Steps[j] = dstSt
+			}
+		}
+		cp.Tasks[i] = dstT
 	}
-	return &copyCfg, nil
+	for i := range cfg.Presets {
+		srcP := cfg.Presets[i]
+		dstP := srcP
+		if srcP.Stages != nil {
+			dstP.Stages = make([]PresetStage, len(srcP.Stages))
+			for j := range srcP.Stages {
+				srcStage := srcP.Stages[j]
+				dstStage := srcStage
+				if srcStage.TaskIDs != nil {
+					dstStage.TaskIDs = make([]string, len(srcStage.TaskIDs))
+					copy(dstStage.TaskIDs, srcStage.TaskIDs)
+				}
+				dstP.Stages[j] = dstStage
+			}
+		}
+		cp.Presets[i] = dstP
+	}
+	return cp
 }
 
 // ExpandEnvVariables 返回展开凭据中 ${ENV_VAR} 占位符后的深拷贝副本
@@ -446,10 +496,7 @@ func ExpandEnvVariables(cfg *EnvConfig) *EnvConfig {
 	if cfg == nil {
 		return nil
 	}
-	cp, err := cloneEnvConfig(cfg)
-	if err != nil {
-		return cfg
-	}
+	cp := cloneEnvConfig(cfg)
 	for i := range cp.Servers {
 		sv := &cp.Servers[i]
 		sv.Password = expandEnv(sv.Password)
@@ -459,11 +506,16 @@ func ExpandEnvVariables(cfg *EnvConfig) *EnvConfig {
 	return cp
 }
 
+var envPlaceholderPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
 func expandEnv(val string) string {
 	if !strings.Contains(val, "${") {
 		return val
 	}
-	return os.ExpandEnv(val)
+	return envPlaceholderPattern.ReplaceAllStringFunc(val, func(match string) string {
+		name := match[2 : len(match)-1]
+		return os.Getenv(name)
+	})
 }
 
 // MaskConfig 返回脱敏后的配置深拷贝副本，将非空密码与私钥口令替换为 SecretMask
@@ -471,16 +523,13 @@ func MaskConfig(cfg *EnvConfig) *EnvConfig {
 	if cfg == nil {
 		return nil
 	}
-	cp, err := cloneEnvConfig(cfg)
-	if err != nil {
-		return cfg
-	}
+	cp := cloneEnvConfig(cfg)
 	for i := range cp.Servers {
 		sv := &cp.Servers[i]
-		if strings.TrimSpace(sv.Password) != "" {
+		if sv.Password != "" {
 			sv.Password = SecretMask
 		}
-		if strings.TrimSpace(sv.Passphrase) != "" {
+		if sv.Passphrase != "" {
 			sv.Passphrase = SecretMask
 		}
 	}
@@ -492,10 +541,7 @@ func SanitizeForExport(cfg *EnvConfig) *EnvConfig {
 	if cfg == nil {
 		return nil
 	}
-	cp, err := cloneEnvConfig(cfg)
-	if err != nil {
-		return cfg
-	}
+	cp := cloneEnvConfig(cfg)
 	for i := range cp.Servers {
 		cp.Servers[i].Password = ""
 		cp.Servers[i].Passphrase = ""
@@ -562,19 +608,14 @@ func LoadEnvConfig(filePath string) (*EnvConfig, error) {
 	return ExpandEnvVariables(cfg), nil
 }
 
-// SaveEnvConfig 校验并通过临时文件原子写入磁盘，避免意外中断导致配置文件损坏
-func SaveEnvConfig(filePath string, cfg *EnvConfig) error {
-	if err := ValidateAndNormalize(cfg); err != nil {
-		return err
-	}
-	cfg.Meta.UpdatedAt = time.Now().UnixMilli()
-
+// writeJSONAtomic 以不转义 HTML 的缩进 JSON 格式通过临时文件原子写入目标路径
+func writeJSONAtomic(filePath, tmpPattern string, v any) error {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
-	if err := enc.Encode(cfg); err != nil {
-		return fmt.Errorf("序列化环境配置失败: %w", err)
+	if err := enc.Encode(v); err != nil {
+		return fmt.Errorf("序列化配置失败: %w", err)
 	}
 
 	dir := filepath.Dir(filePath)
@@ -582,7 +623,7 @@ func SaveEnvConfig(filePath string, cfg *EnvConfig) error {
 		return fmt.Errorf("创建配置目录失败: %w", err)
 	}
 
-	tmpFile, err := os.CreateTemp(dir, ".env-*.tmp")
+	tmpFile, err := os.CreateTemp(dir, tmpPattern)
 	if err != nil {
 		return fmt.Errorf("创建临时配置文件失败: %w", err)
 	}
@@ -601,4 +642,13 @@ func SaveEnvConfig(filePath string, cfg *EnvConfig) error {
 		return fmt.Errorf("原子替换配置文件失败: %w", err)
 	}
 	return nil
+}
+
+// SaveEnvConfig 校验并通过临时文件原子写入磁盘，避免意外中断导致配置文件损坏
+func SaveEnvConfig(filePath string, cfg *EnvConfig) error {
+	if err := ValidateAndNormalize(cfg); err != nil {
+		return err
+	}
+	cfg.Meta.UpdatedAt = time.Now().UnixMilli()
+	return writeJSONAtomic(filePath, ".env-*.tmp", cfg)
 }

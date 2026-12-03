@@ -56,7 +56,7 @@ function renderShell() {
         ? `<button class="btn btn-primary btn-sm" id="tbRunningBtn"><span class="dot dot-run" style="background:#fff"></span> 查看进行中发布</button>`
         : ''}
       <span class="save-pill" id="saveStatusPill">已自动保存</span>
-      <button class="btn btn-ghost btn-sm" id="themeToggleBtn" title="切换明暗主题">${IC.sun}</button>
+      <button class="btn btn-ghost btn-sm" id="themeToggleBtn" title="${state.theme === 'dark' ? '切换浅色主题' : '切换暗色主题'}">${state.theme === 'dark' ? IC.sun : IC.moon}</button>
     </div>`;
 
   setSaveStatus(state.saveStatus);
@@ -80,6 +80,11 @@ function renderShell() {
   document.getElementById('themeToggleBtn').onclick = () => {
     state.theme = state.theme === 'dark' ? 'light' : 'dark';
     document.documentElement.setAttribute('data-theme', state.theme);
+    const themeBtn = document.getElementById('themeToggleBtn');
+    if (themeBtn) {
+      themeBtn.innerHTML = state.theme === 'dark' ? IC.sun : IC.moon;
+      themeBtn.title = state.theme === 'dark' ? '切换浅色主题' : '切换暗色主题';
+    }
     if (state.settings) state.settings.theme = state.theme;
     API.saveSettings({
       maxWorkers: (state.settings && state.settings.maxWorkers) || 10,
@@ -152,9 +157,11 @@ async function switchEnv(id) {
     state.config = res.config;
     state.selectedTaskIds = [];
     state.activePresetId = '';
-    const [kRes, envsRes] = await Promise.all([API.keys(state.activeEnv), API.envs()]);
-    state.keys = (kRes && kRes.keys) || [];
+    const envsRes = await API.envs();
     state.envs = (envsRes && envsRes.envs) || [];
+    if (currentPage === 'history') {
+      await loadHistoryList();
+    }
     renderShell();
     renderCurrentView();
     toast('已切换到环境：' + id, 'ok');
@@ -164,38 +171,37 @@ async function switchEnv(id) {
 }
 
 async function reloadEnvListAndConfig() {
-  const [envsRes, cfgRes, kRes] = await Promise.all([
+  const [envsRes, cfgRes] = await Promise.all([
     API.envs(),
-    API.getEnv(),
-    API.keys()
+    API.getEnv()
   ]);
   state.envs = (envsRes && envsRes.envs) || [];
   state.activeEnv = (envsRes && envsRes.active) || state.activeEnv;
   state.config = cfgRes;
-  state.keys = (kRes && kRes.keys) || [];
   renderShell();
   renderCurrentView();
 }
 
 async function bootstrap() {
   try {
-    const [envsRes, cfgRes, kRes, stRes, curRes] = await Promise.all([
+    const [envsRes, cfgRes, tplRes, stRes, curRes] = await Promise.all([
       API.envs(),
       API.getEnv(),
-      API.keys(),
+      API.templates(),
       API.settings(),
       API.currentDeploy()
     ]);
     state.envs = envsRes.envs || [];
     state.activeEnv = envsRes.active || 'default';
     state.config = cfgRes;
-    state.keys = (kRes && kRes.keys) || [];
+    state.templates = (tplRes && tplRes.templates) || [];
     state.settings = stRes;
     state.theme = (stRes && stRes.theme) || 'light';
 
     if (curRes && curRes.run) {
       state.run = curRes.run;
       state.runLogs = curRes.logs || {};
+      if (typeof assignInitialLogSeqs === 'function') assignInitialLogSeqs(state.runLogs);
     }
 
     state.ready = true;
@@ -226,6 +232,20 @@ async function bootstrap() {
 document.addEventListener('click', () => {
   const envMenu = document.getElementById('envMenu');
   if (envMenu && !envMenu.hidden) envMenu.hidden = true;
+});
+
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  const modal = document.getElementById('modal');
+  if (modal && !modal.hidden) {
+    const closeBtn = document.getElementById('modalCloseBtn');
+    if (closeBtn) closeBtn.click(); else closeModal();
+    return;
+  }
+  const drawer = document.getElementById('drawer');
+  if (drawer && !drawer.hidden) {
+    closeDrawer();
+  }
 });
 
 bootstrap();

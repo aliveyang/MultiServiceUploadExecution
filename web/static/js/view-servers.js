@@ -12,14 +12,19 @@ function renderServersView(root) {
       ? `<span class="badge badge-danger">待补填密码/私钥</span>`
       : `<span class="badge badge-ok">${s.authType === 'key' || s.privateKeyPath ? '私钥认证' : '密码认证'}${s.hostKeyFingerprint ? ' · 已锁指纹' : ''}</span>`;
 
+    const latBadge = s._lastLatencyMs != null ? `<span class="badge badge-ok num">${s._lastLatencyMs}ms</span>` : '';
+
     return `
       <div class="card srv-card">
         <div class="srv-card-hd">
           <div>
             <div style="font-size:15px;font-weight:600">${esc(s.name)}</div>
-            <div class="mono field-hint" style="margin-top:2px">${esc(s.username)}@${esc(s.host)}:${s.port || 22}</div>
+            <div class="mono field-hint num" style="margin-top:2px">${esc(s.username)}@${esc(s.host)}:${s.port || 22}</div>
           </div>
-          ${authBadge}
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+            ${latBadge}
+            ${authBadge}
+          </div>
         </div>
         <div class="field-hint">${refs.length ? '关联任务：' + esc(refs.join('、')) : '尚未绑定到任何发布任务'}</div>
         ${s.note ? `<div class="field-hint">${esc(s.note)}</div>` : ''}
@@ -74,12 +79,13 @@ function renderServersView(root) {
       try {
         const res = await API.testServer(srv, state.activeEnv);
         if (res.ok) {
+          srv._lastLatencyMs = res.latencyMs;
           toast(`连通成功（延迟 ${res.latencyMs}ms）`, 'ok');
           if (res.fingerprint && !srv.hostKeyFingerprint) {
             srv.hostKeyFingerprint = res.fingerprint;
             scheduleAutoSave();
-            renderCurrentView();
           }
+          renderCurrentView();
         } else {
           toast('连接失败：' + res.error, 'err');
         }
@@ -125,10 +131,6 @@ function openServerDrawer(existing) {
     note: ''
   };
 
-  const keysOptions = (state.keys || []).map(k =>
-    `<option value="${esc(k.path)}"${srv.privateKeyPath === k.path ? ' selected' : ''}>${esc(k.name)} (${esc(k.algorithm)})</option>`
-  ).join('');
-
   openDrawer(
     isNew ? '添加服务器' : `编辑服务器：${srv.name}`,
     '密码与私钥仅存于本机配置文件中，支持 ${ENV_VAR} 环境变量引用',
@@ -154,21 +156,11 @@ function openServerDrawer(existing) {
      </div>
      <div id="sdKeyBox" style="display:flex;flex-direction:column;gap:10px" ${srv.authType !== 'key' ? 'hidden' : ''}>
        <div class="field">
-         <label>选择或上传私钥文件</label>
-         <div style="display:flex;gap:8px">
-           <select class="select" id="sdKeySelect">
-             <option value="">-- 从已有密钥选择 --</option>
-             ${keysOptions}
-           </select>
-           <button type="button" class="btn" id="sdImportKeyBtn">导入本地私钥</button>
-         </div>
-       </div>
-       <div class="field">
          <label>私钥路径</label>
-         <input class="input mono" id="sdKeyPath" value="${esc(srv.privateKeyPath || '')}" placeholder="例如 ~/.ssh/id_ed25519 或导入后自动填入">
+         <input class="input mono" id="sdKeyPath" value="${esc(srv.privateKeyPath || '')}" placeholder="例如 ~/.ssh/id_ed25519 或本地私钥绝对路径">
        </div>
        <div class="field">
-         <label>私钥口令（无口令可留空）</label>
+         <label>私钥口令${srv.passphrase === '******' ? '（已配置，留空或保持 ****** 不变）' : '（无口令可留空）'}</label>
          <input class="input mono" id="sdPassphrase" type="password" value="${esc(srv.passphrase || '')}">
        </div>
      </div>
@@ -207,34 +199,16 @@ function openServerDrawer(existing) {
   pwdBtn.onclick = () => switchAuth('password');
   keyBtn.onclick = () => switchAuth('key');
 
-  document.getElementById('sdKeySelect').onchange = e => {
-    if (e.target.value) document.getElementById('sdKeyPath').value = e.target.value;
-  };
-
-  document.getElementById('sdImportKeyBtn').onclick = () => {
-    const inp = document.createElement('input');
-    inp.type = 'file';
-    inp.onchange = () => {
-      const f = inp.files && inp.files[0];
-      if (!f) return;
-      const reader = new FileReader();
-      reader.onload = async () => {
-        try {
-          const pp = document.getElementById('sdPassphrase').value;
-          const res = await API.importKey({ name: f.name, content: String(reader.result || ''), passphrase: pp }, state.activeEnv);
-          document.getElementById('sdKeyPath').value = res.path;
-          const kRes = await API.keys(state.activeEnv);
-          state.keys = kRes.keys || [];
-          toast('私钥已安全入库 (0600)：' + res.name, 'ok');
-        } catch (e) { toast('导入私钥失败：' + e.message, 'err'); }
-      };
-      reader.readAsText(f);
-    };
-    inp.click();
-  };
-
   const collect = () => {
     const isKey = authType === 'key';
+    let pwdVal = isKey ? '' : document.getElementById('sdPass').value;
+    if (!isKey && existing && existing.password === '******' && pwdVal === '') {
+      pwdVal = '******';
+    }
+    let ppVal = isKey ? document.getElementById('sdPassphrase').value : '';
+    if (isKey && existing && existing.passphrase === '******' && ppVal === '') {
+      ppVal = '******';
+    }
     return {
       id: srv.id,
       name: document.getElementById('sdName').value.trim() || document.getElementById('sdHost').value.trim(),
@@ -243,9 +217,9 @@ function openServerDrawer(existing) {
       port: parseInt(document.getElementById('sdPort').value, 10) || 22,
       username: document.getElementById('sdUser').value.trim() || 'root',
       authType,
-      password: isKey ? '' : document.getElementById('sdPass').value,
+      password: pwdVal,
       privateKeyPath: isKey ? document.getElementById('sdKeyPath').value.trim() : '',
-      passphrase: isKey ? document.getElementById('sdPassphrase').value : '',
+      passphrase: ppVal,
       hostKeyFingerprint: document.getElementById('sdFp').value.trim(),
       connectTimeout: parseInt(document.getElementById('sdTimeout').value, 10) || 15
     };
@@ -257,16 +231,20 @@ function openServerDrawer(existing) {
     resEl.innerHTML = `<span class="badge badge-primary">正在握手测试…</span>`;
     try {
       const r = await API.testServer(cur, state.activeEnv);
+      const liveResEl = document.getElementById('sdProbeResult');
+      if (!liveResEl) return;
       if (r.ok) {
-        if (r.fingerprint && !document.getElementById('sdFp').value.trim()) {
-          document.getElementById('sdFp').value = r.fingerprint;
+        const fpInp = document.getElementById('sdFp');
+        if (r.fingerprint && fpInp && !fpInp.value.trim()) {
+          fpInp.value = r.fingerprint;
         }
-        resEl.innerHTML = `<span class="badge badge-ok">连接成功 · 延迟 ${r.latencyMs}ms · 指纹已获取</span>`;
+        liveResEl.innerHTML = `<span class="badge badge-ok">连接成功 · 延迟 ${r.latencyMs}ms · 指纹已获取</span>`;
       } else {
-        resEl.innerHTML = `<span class="badge badge-danger">失败：${esc(r.error)}</span>`;
+        liveResEl.innerHTML = `<span class="badge badge-danger">失败：${esc(r.error)}</span>`;
       }
     } catch (e) {
-      resEl.innerHTML = `<span class="badge badge-danger">${esc(e.message)}</span>`;
+      const liveResEl = document.getElementById('sdProbeResult');
+      if (liveResEl) liveResEl.innerHTML = `<span class="badge badge-danger">${esc(e.message)}</span>`;
     }
   };
 

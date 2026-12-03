@@ -19,7 +19,7 @@ func TestWorkspaceLifecycleAndSettings(t *testing.T) {
 		t.Fatalf("expected 1 default env, got %+v", envs)
 	}
 
-	if IsValidEnvID("settings") || IsValidEnvID("../prod") || IsValidEnvID("") {
+	if IsValidEnvID("settings") || IsValidEnvID("templates") || IsValidEnvID("../prod") || IsValidEnvID("") {
 		t.Fatal("expected reserved or traversal env IDs to be rejected")
 	}
 	if !IsValidEnvID("prod-01") || !IsValidEnvID("dev_local") {
@@ -30,7 +30,7 @@ func TestWorkspaceLifecycleAndSettings(t *testing.T) {
 	defPath, _ := GetEnvPath(wsDir, DefaultEnvID)
 	defCfg, _ := LoadRawEnvConfig(defPath)
 	defCfg.Servers = []ServerConfig{{ID: "s1", Name: "测试机", Host: "10.0.0.2", Username: "root", Password: "abc"}}
-	defCfg.Tasks = []TaskConfig{{ID: "t1", Name: "ifrs9-app", ServerIDs: []string{"s1"}, Steps: []StepConfig{{ID: "st1", Type: StepLocalCmd, Command: "echo ok"}}}}
+	defCfg.Tasks = []TaskConfig{{ID: "t1", Name: "demo-app", ServerIDs: []string{"s1"}, Steps: []StepConfig{{ID: "st1", Type: StepLocalCmd, Command: "echo ok"}}}}
 	if err := SaveEnvConfig(defPath, defCfg); err != nil {
 		t.Fatalf("SaveEnvConfig failed: %v", err)
 	}

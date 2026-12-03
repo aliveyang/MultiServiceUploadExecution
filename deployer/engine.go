@@ -3,8 +3,10 @@ package deployer
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"multi-service-deploy/config"
@@ -77,10 +79,18 @@ func ExecutePlan(ctx context.Context, plan *RunPlan) (*RunRecord, error) {
 			nps := buildTaskNodePlans(sIdx, pt)
 			for i := range nps {
 				baseKey := nps[i].record.NodeKey
-				if _, exists := nodeIdxByKey[baseKey]; exists {
-					nps[i].record.NodeKey = fmt.Sprintf("%s@s%d", baseKey, sIdx+1)
+				finalKey := baseKey
+				if _, exists := nodeIdxByKey[finalKey]; exists {
+					finalKey = fmt.Sprintf("%s@s%d", baseKey, sIdx+1)
+					for suffix := 2; ; suffix++ {
+						if _, dup := nodeIdxByKey[finalKey]; !dup {
+							break
+						}
+						finalKey = fmt.Sprintf("%s@s%d#%d", baseKey, sIdx+1, suffix)
+					}
 				}
-				nodeIdxByKey[nps[i].record.NodeKey] = len(rec.Nodes)
+				nps[i].record.NodeKey = finalKey
+				nodeIdxByKey[finalKey] = len(rec.Nodes)
 				rec.Nodes = append(rec.Nodes, nps[i].record)
 			}
 			stageNodePlans[sIdx][tIdx] = nps
@@ -106,13 +116,7 @@ func ExecutePlan(ctx context.Context, plan *RunPlan) (*RunRecord, error) {
 	snapshotRun := func() *RunRecord {
 		recMu.Lock()
 		defer recMu.Unlock()
-		cp := *rec
-		cp.Nodes = make([]NodeRecord, len(rec.Nodes))
-		for i := range rec.Nodes {
-			cp.Nodes[i] = rec.Nodes[i]
-			cp.Nodes[i].Steps = append([]StepRecord(nil), rec.Nodes[i].Steps...)
-		}
-		return &cp
+		return rec.Clone()
 	}
 
 	emit(EventRunStarted, snapshotRun())
@@ -135,8 +139,7 @@ func ExecutePlan(ctx context.Context, plan *RunPlan) (*RunRecord, error) {
 			continue
 		}
 
-		var stageFailed int32
-		var stageMu sync.Mutex
+		var stageFailed atomic.Int32
 		var wg sync.WaitGroup
 
 		for _, nps := range taskGroups {
@@ -157,13 +160,23 @@ func ExecutePlan(ctx context.Context, plan *RunPlan) (*RunRecord, error) {
 					}
 				}
 
-				// 1. 若任务有本机一次性前置步骤，先在本机执行
+				// 1. 若任务有本机一次性前置步骤，先经信号量限流后在本机执行（执行完即释放令牌，防止与服务器发布死锁）
 				if localPlan != nil {
-					ok := runSingleNode(ctx, *localPlan, updateNode, emit)
+					select {
+					case sem <- struct{}{}:
+					case <-ctx.Done():
+						markNodeSkipped(localPlan.record.NodeKey, "发布已中止", updateNode, emit)
+						for _, sp := range srvPlans {
+							markNodeSkipped(sp.record.NodeKey, "发布已中止", updateNode, emit)
+						}
+						return
+					}
+					ok := func() bool {
+						defer func() { <-sem }()
+						return runSingleNode(ctx, *localPlan, updateNode, emit)
+					}()
 					if !ok {
-						stageMu.Lock()
-						stageFailed++
-						stageMu.Unlock()
+						stageFailed.Add(1)
 						for _, sp := range srvPlans {
 							markNodeSkipped(sp.record.NodeKey, "本机步骤失败，已跳过目标机发布", updateNode, emit)
 						}
@@ -189,9 +202,7 @@ func ExecutePlan(ctx context.Context, plan *RunPlan) (*RunRecord, error) {
 							return
 						}
 						if !runSingleNode(ctx, np, updateNode, emit) {
-							stageMu.Lock()
-							stageFailed++
-							stageMu.Unlock()
+							stageFailed.Add(1)
 						}
 					}(sp)
 				}
@@ -200,7 +211,7 @@ func ExecutePlan(ctx context.Context, plan *RunPlan) (*RunRecord, error) {
 		}
 		wg.Wait()
 
-		if stageFailed > 0 || ctx.Err() != nil {
+		if stageFailed.Load() > 0 || ctx.Err() != nil {
 			aborted = true
 		}
 	}
@@ -390,6 +401,13 @@ func runSingleNode(ctx context.Context, np nodePlan, updateNode func(string, fun
 
 	for idx, step := range np.steps {
 		if err := ctx.Err(); err != nil {
+			updateNode(nodeKey, func(n *NodeRecord) {
+				for k := idx; k < len(n.Steps); k++ {
+					if n.Steps[k].Status == StatusPending {
+						n.Steps[k].Status = StatusSkipped
+					}
+				}
+			})
 			nodeErr = err
 			failedStepID = step.ID
 			break
@@ -566,75 +584,107 @@ func runSingleNode(ctx context.Context, np nodePlan, updateNode func(string, fun
 	return true
 }
 
-// BuildRetryPlan 根据前一次运行记录构造仅重试失败节点的发布计划
+// BuildRetryPlan 根据前一次运行记录构造仅重试失败/中止节点的发布计划（保留原波次顺序与覆盖服务器）
 func BuildRetryPlan(cfg *config.EnvConfig, prev *RunRecord, maxWorkers int) (*RunPlan, error) {
 	if cfg == nil || prev == nil {
 		return nil, fmt.Errorf("缺少环境配置或历史记录，无法生成重试计划")
 	}
 
-	failedLocalTasks := make(map[string]bool)
-	failedSrvByTask := make(map[string]map[string]bool)
-	taskOrder := make([]string, 0)
-	taskSeen := make(map[string]bool)
+	type taskBucket struct {
+		taskID      string
+		localFailed bool
+		allSrvs     []string
+		allSeen     map[string]bool
+		failedSrvs  []string
+		failedSeen  map[string]bool
+	}
+	type stageBucket struct {
+		taskOrder []string
+		tasks     map[string]*taskBucket
+	}
+
+	stageMap := make(map[int]*stageBucket)
+	stageIndices := make([]int, 0)
+	hasRetryable := false
 
 	for _, n := range prev.Nodes {
+		sb, ok := stageMap[n.StageIndex]
+		if !ok {
+			sb = &stageBucket{tasks: make(map[string]*taskBucket)}
+			stageMap[n.StageIndex] = sb
+			stageIndices = append(stageIndices, n.StageIndex)
+		}
+		tb, ok := sb.tasks[n.TaskID]
+		if !ok {
+			tb = &taskBucket{
+				taskID:     n.TaskID,
+				allSeen:    make(map[string]bool),
+				failedSeen: make(map[string]bool),
+			}
+			sb.tasks[n.TaskID] = tb
+			sb.taskOrder = append(sb.taskOrder, n.TaskID)
+		}
+		if !n.IsLocalOnce && n.ServerID != "" && !tb.allSeen[n.ServerID] {
+			tb.allSeen[n.ServerID] = true
+			tb.allSrvs = append(tb.allSrvs, n.ServerID)
+		}
 		if n.Status != StatusFailed && n.Status != StatusCanceled {
 			continue
 		}
-		if !taskSeen[n.TaskID] {
-			taskSeen[n.TaskID] = true
-			taskOrder = append(taskOrder, n.TaskID)
-		}
+		hasRetryable = true
 		if n.IsLocalOnce {
-			failedLocalTasks[n.TaskID] = true
-		} else if n.ServerID != "" {
-			if failedSrvByTask[n.TaskID] == nil {
-				failedSrvByTask[n.TaskID] = make(map[string]bool)
-			}
-			failedSrvByTask[n.TaskID][n.ServerID] = true
+			tb.localFailed = true
+		} else if n.ServerID != "" && !tb.failedSeen[n.ServerID] {
+			tb.failedSeen[n.ServerID] = true
+			tb.failedSrvs = append(tb.failedSrvs, n.ServerID)
 		}
 	}
 
-	if len(taskOrder) == 0 {
+	if !hasRetryable {
 		return nil, fmt.Errorf("上次批次没有失败或中止的节点，无需重试")
 	}
 
-	planTasks := make([]PlanTask, 0, len(taskOrder))
-	for _, tid := range taskOrder {
-		t := cfg.FindTask(tid)
-		if t == nil {
-			continue
-		}
-		var srvs []config.ServerConfig
-		skipLocal := true
-		if failedLocalTasks[tid] {
-			skipLocal = false
-			for _, sid := range t.ServerIDs {
+	sort.Ints(stageIndices)
+	stages := make([][]PlanTask, 0, len(stageIndices))
+	for _, sIdx := range stageIndices {
+		sb := stageMap[sIdx]
+		pts := make([]PlanTask, 0, len(sb.taskOrder))
+		for _, tid := range sb.taskOrder {
+			tb := sb.tasks[tid]
+			if !tb.localFailed && len(tb.failedSrvs) == 0 {
+				continue
+			}
+			t := cfg.FindTask(tid)
+			if t == nil {
+				continue
+			}
+
+			skipLocal := !tb.localFailed
+			srvIDs := tb.failedSrvs
+			if tb.localFailed {
+				srvIDs = tb.allSrvs
+			}
+			srvs := make([]config.ServerConfig, 0, len(srvIDs))
+			for _, sid := range srvIDs {
 				if s := cfg.FindServer(sid); s != nil {
 					srvs = append(srvs, *s)
 				}
 			}
-		} else {
-			failMap := failedSrvByTask[tid]
-			for _, sid := range t.ServerIDs {
-				if failMap[sid] {
-					if s := cfg.FindServer(sid); s != nil {
-						srvs = append(srvs, *s)
-					}
-				}
+			if len(srvs) == 0 && skipLocal {
+				continue
 			}
+			pts = append(pts, PlanTask{
+				Task:          *t,
+				Servers:       srvs,
+				SkipLocalOnce: skipLocal,
+			})
 		}
-		if len(srvs) == 0 && skipLocal {
-			continue
+		if len(pts) > 0 {
+			stages = append(stages, pts)
 		}
-		planTasks = append(planTasks, PlanTask{
-			Task:          *t,
-			Servers:       srvs,
-			SkipLocalOnce: skipLocal,
-		})
 	}
 
-	if len(planTasks) == 0 {
+	if len(stages) == 0 {
 		return nil, fmt.Errorf("失败节点对应的任务或服务器已在当前配置中移除")
 	}
 
@@ -642,7 +692,7 @@ func BuildRetryPlan(cfg *config.EnvConfig, prev *RunRecord, maxWorkers int) (*Ru
 		RunID:      NewRunID(),
 		EnvID:      prev.EnvID,
 		EnvName:    cfg.Meta.Name,
-		Stages:     [][]PlanTask{planTasks},
+		Stages:     stages,
 		MaxWorkers: maxWorkers,
 	}, nil
 }

@@ -3,10 +3,12 @@ package deployer
 import (
 	"bytes"
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,13 +18,30 @@ import (
 	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
-func captureDeployerLog(t *testing.T) *bytes.Buffer {
+type safeBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *safeBuffer) WriteString(str string) {
+	s.mu.Lock()
+	s.buf.WriteString(str)
+	s.mu.Unlock()
+}
+
+func (s *safeBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+func captureDeployerLog(t *testing.T) *safeBuffer {
 	t.Helper()
-	buf := &bytes.Buffer{}
-	prev := logger.OnLog
-	logger.OnLog = func(line string) { buf.WriteString(line + "\n") }
-	t.Cleanup(func() { logger.OnLog = prev })
-	return buf
+	sb := &safeBuffer{}
+	prev := logger.GetOnLog()
+	logger.SetOnLog(func(line string) { sb.WriteString(line + "\n") })
+	t.Cleanup(func() { logger.SetOnLog(prev) })
+	return sb
 }
 
 func TestExecuteLocalCommandWithWorkDir(t *testing.T) {
@@ -119,5 +138,83 @@ func TestTestSSHConnectivityFailure(t *testing.T) {
 	_, _, err := TestSSHConnectivity(ctx, cfg, nil)
 	if err == nil {
 		t.Fatalf("expected error connecting to non-existent SSH server")
+	}
+}
+
+func TestStreamOutputLongLine(t *testing.T) {
+	longLine := strings.Repeat("A", 1500*1024) + "\nafter-long-line\n"
+	var lines []string
+	streamOutputFn(strings.NewReader(longLine), func(line string) {
+		lines = append(lines, line)
+	})
+	if len(lines) < 2 || lines[len(lines)-1] != "after-long-line" {
+		t.Fatalf("expected streamOutputFn to continue after >1MB line, got %d lines, last=%q", len(lines), func() string {
+			if len(lines) == 0 {
+				return ""
+			}
+			return lines[len(lines)-1]
+		}())
+	}
+}
+
+func TestNewSSHClientContextAuthAndCancel(t *testing.T) {
+	// 1. 无任何凭据应直接报错
+	_, err := NewSSHClientContext(context.Background(), config.ServerConfig{
+		Host: "127.0.0.1", Port: 22, Username: "root",
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "认证凭据") {
+		t.Fatalf("expected empty credential error, got %v", err)
+	}
+
+	// 2. TCP 连接建立但握手卡死时，ctx 超时必须立即中断握手
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			// 保持连接不发送 SSH banner，模拟握手挂起
+			time.AfterFunc(2*time.Second, func() { _ = c.Close() })
+		}
+	}()
+
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	var port int
+	for _, ch := range portStr {
+		port = port*10 + int(ch-'0')
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = NewSSHClientContext(ctx, config.ServerConfig{
+		Host: "127.0.0.1", Port: port, Username: "tester", Password: "secret", ConnectTimeout: 10,
+	}, nil)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected stalled handshake to fail on context timeout")
+	}
+	if elapsed > time.Second {
+		t.Fatalf("expected handshake cancellation within 1s, took %v", elapsed)
+	}
+}
+
+func TestRunHealthCheckInvalidURLFastFail(t *testing.T) {
+	start := time.Now()
+	err := RunHealthCheck(context.Background(), nil, config.ServerConfig{}, config.StepConfig{
+		CheckMode:  "http",
+		CheckURL:   "://bad-url",
+		TimeoutSec: 60,
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "格式无效") {
+		t.Fatalf("expected invalid URL error, got %v", err)
+	}
+	if time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("expected fast fail on invalid URL, took %v", time.Since(start))
 	}
 }

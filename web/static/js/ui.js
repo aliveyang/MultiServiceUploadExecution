@@ -9,9 +9,10 @@ const IC = {
   trash: `<svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M2.5 4h9M5.2 4V2.6h3.6V4M3.8 4l.5 7.4h5.4l.5-7.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   close: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>`,
   grip: `<svg width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="4.5" cy="4" r="1" fill="currentColor"/><circle cx="9.5" cy="4" r="1" fill="currentColor"/><circle cx="4.5" cy="7" r="1" fill="currentColor"/><circle cx="9.5" cy="7" r="1" fill="currentColor"/><circle cx="4.5" cy="10" r="1" fill="currentColor"/><circle cx="9.5" cy="10" r="1" fill="currentColor"/></svg>`,
-  scan: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M2.5 5.5V3.5a1 1 0 0 1 1-1h2M10.5 2.5h2a1 1 0 0 1 1 1v2M13.5 10.5v2a1 1 0 0 1-1 1h-2M5.5 13.5h-2a1 1 0 0 1-1-1v-2M2.5 8h11" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`,
   play: `<svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M3.8 2.4L11 7l-7.2 4.6V2.4z" fill="currentColor"/></svg>`,
-  sun: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`
+  sun: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`,
+  moon: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M13.2 10.1A5.5 5.5 0 0 1 5.9 2.8a5.5 5.5 0 1 0 7.3 7.3z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>`,
+  search: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.4"/><path d="M10.4 10.4L13.5 13.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`
 };
 
 function esc(s) {
@@ -28,9 +29,11 @@ function fmtMs(ms) {
   if (ms == null || isNaN(ms) || ms <= 0) return '—';
   if (ms < 1000) return ms + 'ms';
   const s = ms / 1000;
-  if (s < 60) return s.toFixed(1) + 's';
-  const m = Math.floor(s / 60);
-  return m + 'm' + String(Math.round(s - m * 60)).padStart(2, '0') + 's';
+  if (s < 59.5) return s.toFixed(1) + 's';
+  const totalSec = Math.round(s);
+  const m = Math.floor(totalSec / 60);
+  const rem = totalSec % 60;
+  return m + 'm' + String(rem).padStart(2, '0') + 's';
 }
 
 function fmtBytes(b) {
@@ -105,13 +108,21 @@ function closeModal() {
 
 function confirmDialog(title, message, confirmLabel, danger) {
   return new Promise(resolve => {
+    let settled = false;
+    const done = val => {
+      if (settled) return;
+      settled = true;
+      closeModal();
+      resolve(val);
+    };
     openModal(
       title,
       `<p style="margin:0;color:var(--text-2);line-height:1.6">${esc(message)}</p>`,
       `<button class="btn" id="cfmCancel">取消</button>
        <button class="btn ${danger ? 'btn-danger' : 'btn-primary'}" id="cfmOk">${esc(confirmLabel || '确认')}</button>`
     );
-    const done = val => { closeModal(); resolve(val); };
+    document.getElementById('modalBackdrop').onclick = () => done(false);
+    document.getElementById('modalCloseBtn').onclick = () => done(false);
     document.getElementById('cfmCancel').onclick = () => done(false);
     document.getElementById('cfmOk').onclick = () => done(true);
   });
@@ -130,55 +141,6 @@ const REMOTE_SNIPPETS = [
   { label: '重载 Nginx', cmd: 'nginx -t && nginx -s reload' },
   { label: 'Docker Compose 重建', cmd: 'docker compose up -d --build' }
 ];
-
-const TASK_TEMPLATES = {
-  java: () => ({
-    id: uid('task'),
-    name: 'java-service',
-    category: 'java',
-    workDir: '',
-    serverIds: [],
-    steps: [
-      { id: uid('st'), type: 'local_cmd', name: 'Maven 打包', workDir: '', command: 'mvn clean package -DskipTests', runOnce: true },
-      { id: uid('st'), type: 'upload', name: '上传 JAR 包', localPath: 'target/*.jar', remotePath: '/opt/apps/java-service/', backupRemote: true },
-      { id: uid('st'), type: 'remote_cmd', name: '重启 Java 服务', command: "cd /opt/apps/java-service && pkill -f 'java-service.*\\.jar' || true && nohup java -jar *.jar > app.log 2>&1 &" },
-      { id: uid('st'), type: 'health_check', name: '端口健康检查', checkMode: 'tcp', checkPort: 8080, timeoutSec: 60, intervalSec: 2 }
-    ]
-  }),
-  web: () => ({
-    id: uid('task'),
-    name: 'web-frontend',
-    category: 'web',
-    workDir: '',
-    serverIds: [],
-    steps: [
-      { id: uid('st'), type: 'local_cmd', name: '前端打包', workDir: '', command: 'npm run build', runOnce: true },
-      { id: uid('st'), type: 'upload', name: '上传静态站点', localPath: 'dist', remotePath: '/var/www/web-frontend', exclude: ['.DS_Store', '*.map'], cleanRemote: true, backupRemote: true },
-      { id: uid('st'), type: 'remote_cmd', name: '重载 Nginx', command: 'nginx -s reload || true' }
-    ]
-  }),
-  docker: () => ({
-    id: uid('task'),
-    name: 'docker-app',
-    category: 'docker',
-    workDir: '',
-    serverIds: [],
-    steps: [
-      { id: uid('st'), type: 'upload', name: '同步代码与 Dockerfile', localPath: '.', remotePath: '/opt/docker/docker-app', exclude: ['.git', 'node_modules', 'logs'] },
-      { id: uid('st'), type: 'remote_cmd', name: '重建并启动容器', command: 'cd /opt/docker/docker-app && docker compose up -d --build' }
-    ]
-  }),
-  script: () => ({
-    id: uid('task'),
-    name: 'remote-script',
-    category: 'script',
-    workDir: '',
-    serverIds: [],
-    steps: [
-      { id: uid('st'), type: 'remote_cmd', name: '执行远端脚本', command: 'echo "hello deploy"' }
-    ]
-  })
-};
 
 const LEVEL_BADGE = {
   dev: { text: '开发', cls: 'badge-primary' },

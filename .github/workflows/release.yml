@@ -38,7 +38,6 @@ jobs:
           else
             TAG="${GITHUB_REF#refs/tags/}"
           fi
-          # 确保 tag 包含 v 前缀
           if [[ ! "$TAG" =~ ^v ]]; then
             TAG="v${TAG}"
           fi
@@ -52,56 +51,16 @@ jobs:
           echo "==> Running full test suite..."
           go test -v ./...
 
-      - name: Build Cross-Platform Binaries & Archives
+      - name: Build Windows Single Binary
         run: |
           TAG="${{ steps.vars.outputs.TAG }}"
           DIST_DIR="${GITHUB_WORKSPACE:-$PWD}/dist"
           mkdir -p "${DIST_DIR}"
-          
-          # 目标平台矩阵: OS:ARCH:EXT
-          PLATFORMS=(
-            "windows:amd64:.exe"
-            "windows:arm64:.exe"
-            "linux:amd64:"
-            "linux:arm64:"
-            "darwin:amd64:"
-            "darwin:arm64:"
-          )
-          
-          for item in "${PLATFORMS[@]}"; do
-            IFS=":" read -r GOOS GOARCH EXT <<< "${item}"
-            echo "----------------------------------------------------"
-            echo "==> Compiling for ${GOOS}/${GOARCH}..."
-            
-            BUILD_TMP="build_${GOOS}_${GOARCH}"
-            mkdir -p "${BUILD_TMP}"
-            
-            BIN_NAME="deploy${EXT}"
-            LDFLAGS="-s -w -X 'main.Version=${TAG}'"
-            if [ "${GOOS}" = "windows" ]; then
-              LDFLAGS="${LDFLAGS} -H=windowsgui"
-            fi
-            
-            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath \
-              -ldflags="${LDFLAGS}" \
-              -o "${BUILD_TMP}/${BIN_NAME}" .
-              
-            # 复制说明文档
-            cp README.md "${BUILD_TMP}/"
-            
-            if [ "${GOOS}" = "windows" ]; then
-              cp start.bat stop.bat "${BUILD_TMP}/" 2>/dev/null || true
-              ARCHIVE="deploy_${TAG}_${GOOS}_${GOARCH}.zip"
-              (cd "${BUILD_TMP}" && zip -q -r "${DIST_DIR}/${ARCHIVE}" .)
-            else
-              chmod +x "${BUILD_TMP}/${BIN_NAME}"
-              ARCHIVE="deploy_${TAG}_${GOOS}_${GOARCH}.tar.gz"
-              tar -czf "${DIST_DIR}/${ARCHIVE}" -C "${BUILD_TMP}" .
-            fi
-            
-            rm -rf "${BUILD_TMP}"
-            echo "Packaged: ${DIST_DIR}/${ARCHIVE}"
-          done
+
+          echo "==> Compiling for windows/amd64..."
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath \
+            -ldflags="-s -w -H=windowsgui -X 'main.Version=${TAG}'" \
+            -o "${DIST_DIR}/deploy.exe" .
 
       - name: Generate Checksums
         run: |
@@ -109,7 +68,7 @@ jobs:
           DIST_DIR="${GITHUB_WORKSPACE:-$PWD}/dist"
           cd "${DIST_DIR}"
           rm -f checksums.txt
-          sha256sum deploy_* > checksums.txt
+          sha256sum deploy.exe > checksums.txt
           cat checksums.txt
 
       - name: Publish GitHub Release

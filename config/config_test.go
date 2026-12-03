@@ -26,7 +26,7 @@ func TestIsDangerousRemotePath(t *testing.T) {
 		}
 	}
 
-	safe := []string{"/opt/ifrs9/app", "/var/www/ifrs9v4", "/home/deploy/services", "app/dist"}
+	safe := []string{"/opt/apps/demo", "/var/www/demo-web", "/home/deploy/services", "app/dist"}
 	for _, p := range safe {
 		if IsDangerousRemotePath(p) {
 			t.Errorf("expected %q to be safe", p)
@@ -119,13 +119,13 @@ func TestSaveAndLoadRawEnvConfig(t *testing.T) {
 	cfg.Tasks = []TaskConfig{
 		{
 			ID:        "t1",
-			Name:      "ifrs9-app",
+			Name:      "demo-app",
 			Category:  CategoryJava,
-			WorkDir:   `D:\code\ifrs9\ifrs9-app`,
+			WorkDir:   `D:\projects\demo\demo-app`,
 			ServerIDs: []string{"s1"},
 			Steps: []StepConfig{
 				{ID: "st1", Type: StepLocalCmd, Command: "mvn clean package -DskipTests"},
-				{ID: "st2", Type: StepUpload, LocalPath: "target/*.jar", RemotePath: "/opt/ifrs9/app/", BackupRemote: true},
+				{ID: "st2", Type: StepUpload, LocalPath: "target/*.jar", RemotePath: "/opt/apps/demo/", BackupRemote: true},
 				{ID: "st3", Type: StepHealthCheck, CheckMode: "tcp", CheckPort: 8080},
 			},
 		},
@@ -144,5 +144,80 @@ func TestSaveAndLoadRawEnvConfig(t *testing.T) {
 	}
 	if loaded.Servers[0].Port != 22 || loaded.Tasks[0].Steps[2].TimeoutSec != 60 {
 		t.Fatalf("expected default port 22 and timeout 60, got port=%d timeout=%d", loaded.Servers[0].Port, loaded.Tasks[0].Steps[2].TimeoutSec)
+	}
+}
+
+func TestExpandEnvPreservesLiteralDollarsAndMasksWhitespace(t *testing.T) {
+	t.Setenv("TEST_PP_VAL", "ok-pp")
+	cfg := DefaultEnvConfig("test", "测试", EnvLevelTest)
+	cfg.Servers = []ServerConfig{
+		{
+			ID:         "s1",
+			Host:       "10.0.0.1",
+			Username:   "root",
+			Password:   "p@ss$123$$end",
+			Passphrase: "${TEST_PP_VAL}",
+		},
+		{
+			ID:         "s2",
+			Host:       "10.0.0.2",
+			Username:   "root",
+			Password:   "   ",
+			Passphrase: "\t",
+		},
+	}
+
+	expanded := ExpandEnvVariables(cfg)
+	if expanded.Servers[0].Password != "p@ss$123$$end" {
+		t.Fatalf("expected literal $ in password preserved, got %q", expanded.Servers[0].Password)
+	}
+	if expanded.Servers[0].Passphrase != "ok-pp" {
+		t.Fatalf("expected ${TEST_PP_VAL} expanded, got %q", expanded.Servers[0].Passphrase)
+	}
+
+	masked := MaskConfig(cfg)
+	if masked.Servers[1].Password != SecretMask || masked.Servers[1].Passphrase != SecretMask {
+		t.Fatalf("expected whitespace secrets masked, got pass=%q pp=%q", masked.Servers[1].Password, masked.Servers[1].Passphrase)
+	}
+}
+
+func TestCloneEnvConfigDeepCopyIndependence(t *testing.T) {
+	en := true
+	ro := false
+	orig := &EnvConfig{
+		Version: CurrentConfigVersion,
+		Meta:    EnvMeta{Name: "orig", Level: EnvLevelTest},
+		Servers: []ServerConfig{{ID: "s1", Host: "10.0.0.1", Username: "root"}},
+		Tasks: []TaskConfig{{
+			ID:        "t1",
+			Name:      "app",
+			ServerIDs: []string{"s1"},
+			Steps: []StepConfig{{
+				ID:      "st1",
+				Type:    StepLocalCmd,
+				Enabled: &en,
+				RunOnce: &ro,
+				Exclude: []string{".git"},
+			}},
+		}},
+		Presets: []PresetConfig{{
+			ID:     "p1",
+			Name:   "全量",
+			Stages: []PresetStage{{Name: "第1批", TaskIDs: []string{"t1"}}},
+		}},
+	}
+
+	cp := cloneEnvConfig(orig)
+	cp.Servers[0].Host = "10.0.0.99"
+	cp.Tasks[0].ServerIDs[0] = "s2"
+	*cp.Tasks[0].Steps[0].Enabled = false
+	*cp.Tasks[0].Steps[0].RunOnce = true
+	cp.Tasks[0].Steps[0].Exclude[0] = "node_modules"
+	cp.Presets[0].Stages[0].TaskIDs[0] = "t2"
+
+	if orig.Servers[0].Host != "10.0.0.1" || orig.Tasks[0].ServerIDs[0] != "s1" ||
+		!*orig.Tasks[0].Steps[0].Enabled || *orig.Tasks[0].Steps[0].RunOnce ||
+		orig.Tasks[0].Steps[0].Exclude[0] != ".git" || orig.Presets[0].Stages[0].TaskIDs[0] != "t1" {
+		t.Fatalf("mutating cloned config leaked into original: %+v", orig)
 	}
 }

@@ -19,31 +19,32 @@ type settingsView struct {
 	Theme             string `json:"theme"`
 }
 
-func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodGet:
-		s.writeSettingsView(w)
-	case http.MethodPost:
-		s.saveSettings(w, r)
-	default:
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-	}
+func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
+	s.writeSettingsView(w)
 }
 
 func (s *Server) currentSettings() config.Settings {
 	s.settingsMu.RLock()
 	defer s.settingsMu.RUnlock()
-	return s.Settings
+	return s.settings
 }
 
 func (s *Server) persistActiveEnv(envID string) {
 	s.settingsMu.Lock()
-	s.Settings.ActiveEnv = envID
-	st := s.Settings
+	s.settings.ActiveEnv = envID
+	st := s.settings
 	s.settingsMu.Unlock()
 	if err := config.SaveSettings(s.workspaceDir, &st); err != nil {
 		logger.Error("保存活动环境失败: %v", err)
 	}
+}
+
+func needsRestart(listenAddrSetting, activeAddr string) bool {
+	effective := strings.TrimSpace(listenAddrSetting)
+	if effective == "" {
+		effective = config.DefaultListenAddr
+	}
+	return effective != activeAddr
 }
 
 func (s *Server) writeSettingsView(w http.ResponseWriter) {
@@ -62,11 +63,11 @@ func (s *Server) writeSettingsView(w http.ResponseWriter) {
 	if view.Theme == "" {
 		view.Theme = config.DefaultTheme
 	}
-	view.ListenAddrRestart = view.ListenAddrSetting != "" && view.ListenAddrSetting != s.addr
+	view.ListenAddrRestart = needsRestart(view.ListenAddrSetting, s.addr)
 	writeJSON(w, http.StatusOK, view)
 }
 
-func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	var req config.Settings
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "设置 JSON 解析失败")
@@ -83,20 +84,20 @@ func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.settingsMu.Lock()
-	req.ActiveEnv = s.Settings.ActiveEnv
+	req.ActiveEnv = s.settings.ActiveEnv
 	if req.Theme == "" {
-		req.Theme = s.Settings.Theme
+		req.Theme = s.settings.Theme
 	}
-	s.Settings = req
-	toSave := s.Settings
-	s.settingsMu.Unlock()
-
+	toSave := req
 	if err := config.SaveSettings(s.workspaceDir, &toSave); err != nil {
+		s.settingsMu.Unlock()
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.settings = toSave
+	s.settingsMu.Unlock()
 
-	restartRequired := strings.TrimSpace(req.ListenAddr) != "" && strings.TrimSpace(req.ListenAddr) != s.addr
+	restartRequired := needsRestart(toSave.ListenAddr, s.addr)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          "ok",
 		"restartRequired": restartRequired,

@@ -47,20 +47,59 @@ type UploadStepOptions struct {
 
 // SFTPUploader 封装 SFTP 文件与目录传输
 type SFTPUploader struct {
-	sftpClient *sftp.Client
-	log        *logger.ServiceLogger
+	sftpClient  *sftp.Client
+	log         *logger.ServiceLogger
+	createdDirs map[string]bool
 }
 
-// NewSFTPUploader 创建 SFTP 上传器
+// NewSFTPUploader 创建 SFTP 上传器（开启并发写管线提升大文件传输吞吐）
 func NewSFTPUploader(sshClient *SSHClient, log *logger.ServiceLogger) (*SFTPUploader, error) {
 	if log == nil {
 		log = logger.NewServiceLogger("SFTP", 0)
 	}
-	client, err := sftp.NewClient(sshClient.client)
+	client, err := sftp.NewClient(
+		sshClient.client,
+		sftp.UseConcurrentWrites(true),
+		sftp.MaxConcurrentRequestsPerFile(64),
+		sftp.MaxPacket(32768),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("初始化 SFTP 子系统失败: %w", err)
 	}
-	return &SFTPUploader{sftpClient: client, log: log}, nil
+	return &SFTPUploader{
+		sftpClient:  client,
+		log:         log,
+		createdDirs: make(map[string]bool),
+	}, nil
+}
+
+func (u *SFTPUploader) ensureRemoteDir(remoteDir string) error {
+	clean := path.Clean(strings.ReplaceAll(strings.TrimSpace(remoteDir), "\\", "/"))
+	if clean == "." || clean == "" {
+		return nil
+	}
+	if u.createdDirs != nil && u.createdDirs[clean] {
+		return nil
+	}
+	if err := u.sftpClient.MkdirAll(clean); err != nil {
+		return err
+	}
+	if u.createdDirs != nil {
+		u.createdDirs[clean] = true
+	}
+	return nil
+}
+
+func (u *SFTPUploader) invalidateDirCache(target string) {
+	if len(u.createdDirs) == 0 {
+		return
+	}
+	clean := path.Clean(strings.ReplaceAll(strings.TrimSpace(target), "\\", "/"))
+	for k := range u.createdDirs {
+		if k == clean || strings.HasPrefix(k, clean+"/") {
+			delete(u.createdDirs, k)
+		}
+	}
 }
 
 // Close 关闭 SFTP 客户端
@@ -115,7 +154,8 @@ func (u *SFTPUploader) UploadStepContext(ctx context.Context, opts UploadStepOpt
 	}
 	stats := &UploadStats{}
 
-	if opts.CleanRemote && len(sources) > 0 && strings.HasSuffix(remotePath, "/") {
+	isTargetDir := strings.HasSuffix(remotePath, "/") || len(sources) > 1
+	if isTargetDir && opts.CleanRemote {
 		if config.IsDangerousRemotePath(remotePath) {
 			return nil, fmt.Errorf("拒绝清理高危远端路径 %q", remotePath)
 		}
@@ -151,11 +191,18 @@ func (u *SFTPUploader) UploadStepContext(ctx context.Context, opts UploadStepOpt
 		}
 
 		targetFile := remotePath
-		if strings.HasSuffix(remotePath, "/") || len(sources) > 1 {
+		if isTargetDir {
 			targetFile = path.Join(remotePath, filepath.Base(src))
 		}
-		if opts.BackupRemote && !opts.CleanRemote {
+		if opts.BackupRemote && !(isTargetDir && opts.CleanRemote) {
 			if err := u.backupRemoteTarget(targetFile, emit); err != nil {
+				return nil, err
+			}
+		} else if !isTargetDir && opts.CleanRemote && !opts.BackupRemote {
+			if config.IsDangerousRemotePath(targetFile) {
+				return nil, fmt.Errorf("拒绝清理高危远端路径 %q", targetFile)
+			}
+			if err := u.cleanRemoteIfExists(targetFile, emit); err != nil {
 				return nil, err
 			}
 		}
@@ -222,34 +269,48 @@ func (u *SFTPUploader) backupRemoteTarget(targetFile string, emit func(string)) 
 }
 
 func (u *SFTPUploader) backupIfExists(remoteTarget string, emit func(string)) (bool, error) {
+	if config.IsDangerousRemotePath(remoteTarget) {
+		return false, fmt.Errorf("拒绝备份高危远端路径 %q", remoteTarget)
+	}
 	target := strings.TrimRight(remoteTarget, "/")
 	if target == "" {
 		return false, nil
 	}
 	if _, err := u.sftpClient.Stat(target); err != nil {
-		return false, nil
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("检查远端备份目标 %q 失败: %w", target, err)
 	}
-	bakPath := fmt.Sprintf("%s.bak.%s", target, time.Now().Format("20060102-150405"))
+	bakPath := fmt.Sprintf("%s.bak.%s", target, strings.ReplaceAll(time.Now().Format("20060102-150405.000"), ".", "-"))
 	emit(fmt.Sprintf("自动备份旧版本: %s -> %s", target, bakPath))
 	if err := u.sftpClient.Rename(target, bakPath); err != nil {
 		return false, fmt.Errorf("备份远端目标 %q 失败: %w", target, err)
 	}
+	u.invalidateDirCache(target)
 	return true, nil
 }
 
 func (u *SFTPUploader) cleanRemoteIfExists(remoteTarget string, emit func(string)) error {
+	if config.IsDangerousRemotePath(remoteTarget) {
+		return fmt.Errorf("拒绝清理高危远端路径 %q", remoteTarget)
+	}
 	target := strings.TrimRight(remoteTarget, "/")
 	if target == "" {
 		return nil
 	}
 	if _, err := u.sftpClient.Stat(target); err != nil {
-		// 首次发布远端目录尚未存在时跳过清理，避免误报失败
-		return nil
+		if os.IsNotExist(err) {
+			// 首次发布远端目录尚未存在时跳过清理，避免误报失败
+			return nil
+		}
+		return fmt.Errorf("检查远端清理目录 %q 失败: %w", target, err)
 	}
-	emit(fmt.Sprintf("正在清理远端目录: %s", target))
+	emit(fmt.Sprintf("正在清理远端目标: %s", target))
 	if err := u.sftpClient.RemoveAll(target); err != nil {
-		return fmt.Errorf("清理远端目录 %q 失败: %w", target, err)
+		return fmt.Errorf("清理远端目标 %q 失败: %w", target, err)
 	}
+	u.invalidateDirCache(target)
 	return nil
 }
 
@@ -322,7 +383,7 @@ func (u *SFTPUploader) uploadDirContext(ctx context.Context, localDir, remoteDir
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("上传被中止 (canceled): %w", err)
 	}
-	if err := u.sftpClient.MkdirAll(remoteDir); err != nil {
+	if err := u.ensureRemoteDir(remoteDir); err != nil {
 		return fmt.Errorf("创建远端目录 %q 失败: %w", remoteDir, err)
 	}
 
@@ -360,7 +421,7 @@ func (u *SFTPUploader) uploadFileContext(ctx context.Context, localFilePath, rem
 	}
 
 	remoteDir := path.Dir(remoteFilePath)
-	if err := u.sftpClient.MkdirAll(remoteDir); err != nil {
+	if err := u.ensureRemoteDir(remoteDir); err != nil {
 		return fmt.Errorf("创建远端父目录 %q 失败: %w", remoteDir, err)
 	}
 
@@ -379,18 +440,18 @@ func (u *SFTPUploader) uploadFileContext(ctx context.Context, localFilePath, rem
 	if err != nil {
 		return fmt.Errorf("创建远端文件 %q 失败: %w", remoteFilePath, err)
 	}
-	defer dstFile.Close()
-
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = srcFile.Close()
+	dstClosed := false
+	defer func() {
+		if !dstClosed {
 			_ = dstFile.Close()
-		case <-done:
 		}
 	}()
+
+	stopWatch := context.AfterFunc(ctx, func() {
+		_ = srcFile.Close()
+		_ = dstFile.Close()
+	})
+	defer stopWatch()
 
 	buf := make([]byte, 64*1024)
 	fileName := filepath.Base(localFilePath)
@@ -430,7 +491,19 @@ func (u *SFTPUploader) uploadFileContext(ctx context.Context, localFilePath, rem
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("上传被中止 (canceled): %w", err)
 	}
-	_ = u.sftpClient.Chmod(remoteFilePath, srcStat.Mode())
+	stopWatch()
+	dstClosed = true
+	if err := dstFile.Close(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("上传被中止 (canceled): %w", ctx.Err())
+		}
+		return fmt.Errorf("关闭/刷盘远端文件 %q 失败: %w", remoteFilePath, err)
+	}
+	perm := srcStat.Mode().Perm() & 0755
+	if perm == 0 {
+		perm = 0644
+	}
+	_ = u.sftpClient.Chmod(remoteFilePath, perm)
 
 	stats.TotalFiles++
 	stats.TotalBytes += written
@@ -451,7 +524,7 @@ func (p *progressTracker) add(delta int64, file string) {
 		return
 	}
 	now := time.Now()
-	if !p.lastEmit.IsZero() && now.Sub(p.lastEmit) < 150*time.Millisecond && p.transferred < p.total {
+	if !p.lastEmit.IsZero() && now.Sub(p.lastEmit) < 150*time.Millisecond {
 		return
 	}
 	p.lastEmit = now

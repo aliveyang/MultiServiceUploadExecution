@@ -2,6 +2,7 @@ package deployer
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -68,7 +69,7 @@ func splitCommandLines(command string) []string {
 	out := make([]string, 0, len(raw))
 	for _, l := range raw {
 		trimmed := strings.TrimSpace(l)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(strings.ToUpper(trimmed), "REM ") {
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.EqualFold(trimmed, "REM") || strings.HasPrefix(strings.ToUpper(trimmed), "REM ") {
 			continue
 		}
 		out = append(out, trimmed)
@@ -97,19 +98,6 @@ func runSingleLocalLine(ctx context.Context, line, workDir string, extraEnv []st
 		cmd.Env = append(os.Environ(), extraEnv...)
 	}
 
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return fmt.Errorf("创建标准输出管道失败: %w", err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return fmt.Errorf("创建标准错误管道失败: %w", err)
-	}
-
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("启动本地命令 %q 失败: %w", line, err)
-	}
-
 	var lineMu sync.Mutex
 	emit := func(text string) {
 		log.CommandOutput(text)
@@ -120,13 +108,16 @@ func runSingleLocalLine(ctx context.Context, line, workDir string, extraEnv []st
 		}
 	}
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() { defer wg.Done(); streamOutputFn(stdout, emit) }()
-	go func() { defer wg.Done(); streamOutputFn(stderr, emit) }()
-	wg.Wait()
+	stdoutW := &lineStreamWriter{emit: emit}
+	stderrW := &lineStreamWriter{emit: emit}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
 
-	if err := cmd.Wait(); err != nil {
+	err := cmd.Run()
+	stdoutW.Flush()
+	stderrW.Flush()
+
+	if err != nil {
 		if ctx.Err() != nil {
 			return fmt.Errorf("本地命令 %q canceled: %w", line, ctx.Err())
 		}
@@ -151,7 +142,7 @@ func NewSSHClientContext(ctx context.Context, server config.ServerConfig, log *l
 	authMethods := make([]ssh.AuthMethod, 0, 2)
 	authType := strings.ToLower(strings.TrimSpace(server.AuthType))
 	useKey := authType == "key" || (authType == "" && strings.TrimSpace(server.PrivateKeyPath) != "")
-	usePwd := authType == "password" || (authType == "" && strings.TrimSpace(server.Password) != "")
+	usePwd := authType == "password" || (authType == "" && server.Password != "")
 
 	if useKey && strings.TrimSpace(server.PrivateKeyPath) != "" {
 		keyBytes, err := os.ReadFile(server.PrivateKeyPath)
@@ -159,7 +150,7 @@ func NewSSHClientContext(ctx context.Context, server config.ServerConfig, log *l
 			return nil, fmt.Errorf("读取私钥文件 %q 失败: %w", server.PrivateKeyPath, err)
 		}
 		var signer ssh.Signer
-		if strings.TrimSpace(server.Passphrase) != "" {
+		if server.Passphrase != "" {
 			signer, err = ssh.ParsePrivateKeyWithPassphrase(keyBytes, []byte(server.Passphrase))
 		} else {
 			signer, err = ssh.ParsePrivateKey(keyBytes)
@@ -170,8 +161,11 @@ func NewSSHClientContext(ctx context.Context, server config.ServerConfig, log *l
 		authMethods = append(authMethods, ssh.PublicKeys(signer))
 	}
 
-	if usePwd && strings.TrimSpace(server.Password) != "" {
+	if usePwd && server.Password != "" {
 		authMethods = append(authMethods, ssh.Password(server.Password))
+	}
+	if len(authMethods) == 0 {
+		return nil, fmt.Errorf("未配置有效的 SSH 认证凭据（密码或私钥）")
 	}
 
 	timeout := time.Duration(server.ConnectTimeout) * time.Second
@@ -206,17 +200,31 @@ func NewSSHClientContext(ctx context.Context, server config.ServerConfig, log *l
 	addr := net.JoinHostPort(server.Host, fmt.Sprintf("%d", port))
 	log.Info("正在连接 SSH %s@%s ...", server.Username, addr)
 
-	var d net.Dialer
+	d := net.Dialer{Timeout: timeout}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("连接服务器 %s 失败: %w", addr, err)
 	}
 
+	// 为 SSH 握手设置总超时与 Context 取消监听，避免握手卡死无法中止
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	stopHandshakeWatch := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
 	ncc, chans, reqs, err := ssh.NewClientConn(conn, addr, sshConfig)
+	stopHandshakeWatch()
 	if err != nil {
 		_ = conn.Close()
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("SSH 连接被中止 (%s): %w", addr, ctx.Err())
+		}
 		return nil, fmt.Errorf("SSH 握手或认证失败 (%s): %w", addr, err)
 	}
+	if err := ctx.Err(); err != nil {
+		_ = ncc.Close()
+		return nil, fmt.Errorf("SSH 连接被中止 (%s): %w", addr, err)
+	}
+	_ = conn.SetDeadline(time.Time{})
 	client := ssh.NewClient(ncc, chans, reqs)
 
 	log.Success("SSH 已连接 %s", addr)
@@ -263,6 +271,9 @@ func TestSSHConnectivity(ctx context.Context, server config.ServerConfig, log *l
 
 // ExecuteRemoteCommandContext 在远端服务器执行命令，支持实时流式回调与 Context 中断
 func (s *SSHClient) ExecuteRemoteCommandContext(ctx context.Context, command string, onLine func(string)) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("远端命令被中止 (canceled): %w", err)
+	}
 	trimmed := strings.TrimSpace(command)
 	if trimmed == "" {
 		return nil
@@ -302,16 +313,11 @@ func (s *SSHClient) ExecuteRemoteCommandContext(ctx context.Context, command str
 	go func() { defer wg.Done(); streamOutputFn(stdout, emit) }()
 	go func() { defer wg.Done(); streamOutputFn(stderr, emit) }()
 
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = session.Signal(ssh.SIGINT)
-			_ = session.Close()
-		case <-done:
-		}
-	}()
+	stopCmdWatch := context.AfterFunc(ctx, func() {
+		_ = session.Signal(ssh.SIGINT)
+		_ = session.Close()
+	})
+	defer stopCmdWatch()
 
 	if err := session.Run(trimmed); err != nil {
 		wg.Wait()
@@ -325,13 +331,73 @@ func (s *SSHClient) ExecuteRemoteCommandContext(ctx context.Context, command str
 	return nil
 }
 
+const maxLineChunk = 4 * 1024 * 1024
+
+func emitDecodedLine(raw []byte, emit func(string)) {
+	trimmedBytes := bytes.TrimRight(raw, "\r\n")
+	if len(trimmedBytes) == 0 {
+		return
+	}
+	line := decodeConsoleBytes(trimmedBytes)
+	if strings.TrimSpace(line) != "" {
+		emit(line)
+	}
+}
+
+type lineStreamWriter struct {
+	buf  []byte
+	emit func(string)
+}
+
+func (w *lineStreamWriter) Write(p []byte) (int, error) {
+	total := len(p)
+	for len(p) > 0 {
+		if idx := bytes.IndexByte(p, '\n'); idx >= 0 {
+			w.buf = append(w.buf, p[:idx+1]...)
+			emitDecodedLine(w.buf, w.emit)
+			w.buf = w.buf[:0]
+			p = p[idx+1:]
+		} else {
+			w.buf = append(w.buf, p...)
+			if len(w.buf) >= maxLineChunk {
+				emitDecodedLine(w.buf, w.emit)
+				w.buf = w.buf[:0]
+			}
+			break
+		}
+	}
+	return total, nil
+}
+
+func (w *lineStreamWriter) Flush() {
+	if len(w.buf) > 0 {
+		emitDecodedLine(w.buf, w.emit)
+		w.buf = w.buf[:0]
+	}
+}
+
 func streamOutputFn(r io.Reader, emit func(string)) {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		line := decodeConsoleBytes(scanner.Bytes())
-		if strings.TrimSpace(line) != "" {
-			emit(line)
+	reader := bufio.NewReaderSize(r, 64*1024)
+	var lineBuf []byte
+
+	for {
+		frag, err := reader.ReadSlice('\n')
+		if len(frag) > 0 {
+			lineBuf = append(lineBuf, frag...)
+		}
+		if err == bufio.ErrBufferFull {
+			if len(lineBuf) >= maxLineChunk {
+				emitDecodedLine(lineBuf, emit)
+				lineBuf = lineBuf[:0]
+			}
+			continue
+		}
+		if len(lineBuf) > 0 {
+			emitDecodedLine(lineBuf, emit)
+			lineBuf = lineBuf[:0]
+		}
+		if err != nil {
+			break
 		}
 	}
 }

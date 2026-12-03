@@ -74,7 +74,7 @@ func LoadSettings(wsDir string) (*Settings, error) {
 	return st, nil
 }
 
-// SaveSettings 校验并保存运行时设置到 settings.json
+// SaveSettings 校验并通过临时文件原子写入运行时设置到 settings.json
 func SaveSettings(wsDir string, st *Settings) error {
 	if st == nil {
 		return fmt.Errorf("设置对象不能为空")
@@ -82,21 +82,7 @@ func SaveSettings(wsDir string, st *Settings) error {
 	if err := st.Validate(); err != nil {
 		return err
 	}
-
-	wsDir = ResolveWorkspaceDir(wsDir)
-	if err := os.MkdirAll(wsDir, 0755); err != nil {
-		return fmt.Errorf("创建设置目录失败: %w", err)
-	}
-
-	data, err := json.MarshalIndent(st, "", "  ")
-	if err != nil {
-		return fmt.Errorf("序列化设置失败: %w", err)
-	}
-
-	if err := os.WriteFile(SettingsPath(wsDir), data, 0644); err != nil {
-		return fmt.Errorf("写入设置文件失败: %w", err)
-	}
-	return nil
+	return writeJSONAtomic(SettingsPath(wsDir), ".settings-*.tmp", st)
 }
 
 // Validate 校验设置字段合法性

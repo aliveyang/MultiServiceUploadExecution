@@ -1,18 +1,15 @@
 package web
 
 import (
+	"bufio"
 	"bytes"
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -146,100 +143,84 @@ func TestEnvLifecycleMaskExportImport(t *testing.T) {
 	}
 }
 
-func TestProjectDetectSingleAndMulti(t *testing.T) {
+func TestTemplatesLifecycleAndCSRF(t *testing.T) {
 	_, h := newTestServer(t)
 
-	root := t.TempDir()
-	javaDir := filepath.Join(root, "ifrs9-app")
-	webDir := filepath.Join(root, "ifrs9v4-web")
-	_ = os.MkdirAll(javaDir, 0755)
-	_ = os.MkdirAll(webDir, 0755)
-	_ = os.WriteFile(filepath.Join(javaDir, "pom.xml"), []byte("<project/>"), 0644)
-	_ = os.WriteFile(filepath.Join(webDir, "package.json"), []byte("{}"), 0644)
-	// 放置 .env 确认仅作为目录存在测试，接口绝不会读取其内容
-	_ = os.WriteFile(filepath.Join(javaDir, ".env"), []byte("SECRET_KEY=DO_NOT_READ"), 0644)
-
-	rr := doJSONReq(t, h, http.MethodPost, "/api/project/detect", map[string]string{"path": root}, "")
+	// 1. 默认返回 4 个内置模板
+	rr := doJSONReq(t, h, http.MethodGet, "/api/templates", nil, "")
 	if rr.Code != http.StatusOK {
-		t.Fatalf("detect multi failed: %d %s", rr.Code, rr.Body.String())
+		t.Fatalf("GET /api/templates failed: %d %s", rr.Code, rr.Body.String())
 	}
-	if strings.Contains(rr.Body.String(), "DO_NOT_READ") {
-		t.Fatal("detect endpoint must never read .env content")
+	var listResp struct {
+		Templates []config.TaskTemplate `json:"templates"`
 	}
-
-	var resp struct {
-		Projects []detectedProject `json:"projects"`
-	}
-	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+	if err := json.Unmarshal(rr.Body.Bytes(), &listResp); err != nil {
 		t.Fatal(err)
 	}
-	if len(resp.Projects) != 2 {
-		t.Fatalf("expected 2 detected projects, got %d: %+v", len(resp.Projects), resp.Projects)
-	}
-	if resp.Projects[0].Category != config.CategoryJava || resp.Projects[1].Category != config.CategoryWeb {
-		t.Fatalf("unexpected categories: %+v", resp.Projects)
+	if len(listResp.Templates) != 4 {
+		t.Fatalf("expected 4 default templates, got %d", len(listResp.Templates))
 	}
 
-	// 单项目扫描
-	rr = doJSONReq(t, h, http.MethodPost, "/api/project/detect", map[string]string{"path": javaDir}, "")
-	if rr.Code != http.StatusOK {
-		t.Fatalf("detect single failed: %d", rr.Code)
+	// 2. 跨站 Origin 修改模板必须被 CSRF 拦截
+	rr = doJSONReq(t, h, http.MethodPut, "/api/templates", map[string]any{"templates": listResp.Templates}, "https://evil.example.com")
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("expected cross-origin PUT /api/templates to return 403, got %d", rr.Code)
 	}
-	var single struct {
-		Projects []detectedProject `json:"projects"`
-	}
-	_ = json.Unmarshal(rr.Body.Bytes(), &single)
-	if len(single.Projects) != 1 || single.Projects[0].Marker != "pom.xml" {
-		t.Fatalf("unexpected single detect result: %+v", single.Projects)
-	}
-}
 
-func TestKeysImportSecurity(t *testing.T) {
-	srv, h := newTestServer(t)
-
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pemBytes := pem.EncodeToMemory(&pem.Block{
-		Type:  "RSA PRIVATE KEY",
-		Bytes: x509.MarshalPKCS1PrivateKey(priv),
+	// 3. 修改已有模板并新增自定义模板
+	updated := append([]config.TaskTemplate{}, listResp.Templates...)
+	updated[0].Name = "自定义 Java 模板"
+	updated = append(updated, config.TaskTemplate{
+		ID:          "tpl-custom",
+		Name:        "自定义 Go 服务",
+		Description: "编译上传并重启",
+		Category:    config.CategoryScript,
+		DefaultName: "go-app",
+		Steps: []config.StepConfig{
+			{ID: "st1", Type: config.StepLocalCmd, Name: "编译", Command: "go build -o app ."},
+			{ID: "st2", Type: config.StepUpload, Name: "上传", LocalPath: "app", RemotePath: "/opt/apps/go-app/", BackupRemote: true},
+		},
 	})
-
-	rr := doJSONReq(t, h, http.MethodPost, "/api/keys", map[string]string{
-		"name":    "id_rsa_test",
-		"content": string(pemBytes),
-	}, "")
+	rr = doJSONReq(t, h, http.MethodPut, "/api/templates", map[string]any{"templates": updated}, "http://127.0.0.1:8080")
 	if rr.Code != http.StatusOK {
-		t.Fatalf("import key failed: %d %s", rr.Code, rr.Body.String())
-	}
-	if strings.Contains(rr.Body.String(), "PRIVATE KEY") {
-		t.Fatal("key API must never return private key content")
+		t.Fatalf("PUT /api/templates failed: %d %s", rr.Code, rr.Body.String())
 	}
 
-	// 非法路径穿越密钥名必须拒绝
-	rr = doJSONReq(t, h, http.MethodPost, "/api/keys", map[string]string{
-		"name":    "../../evil",
-		"content": string(pemBytes),
-	}, "")
+	rr = doJSONReq(t, h, http.MethodGet, "/api/templates", nil, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/templates after update failed: %d", rr.Code)
+	}
+	var afterSave struct {
+		Templates []config.TaskTemplate `json:"templates"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &afterSave)
+	if len(afterSave.Templates) != 5 || afterSave.Templates[0].Name != "自定义 Java 模板" || afterSave.Templates[4].ID != "tpl-custom" {
+		t.Fatalf("unexpected templates after save: %+v", afterSave.Templates)
+	}
+
+	// 4. 高危路径模板必须返回 400
+	bad := []config.TaskTemplate{{
+		ID:       "tpl-danger",
+		Name:     "高危模板",
+		Category: config.CategoryScript,
+		Steps:    []config.StepConfig{{ID: "st1", Type: config.StepUpload, LocalPath: "dist", RemotePath: "/etc", CleanRemote: true}},
+	}}
+	rr = doJSONReq(t, h, http.MethodPut, "/api/templates", map[string]any{"templates": bad}, "http://localhost:8080")
 	if rr.Code != http.StatusBadRequest {
-		t.Fatalf("expected traversal key name to return 400, got %d", rr.Code)
+		t.Fatalf("expected dangerous template to return 400, got %d", rr.Code)
 	}
 
-	// 检查权限（POSIX 下应为 0600，Windows 下验证文件存在）
-	keyPath := filepath.Join(keysDir(srv.workspaceDir, "default"), "id_rsa_test")
-	fi, err := os.Stat(keyPath)
-	if err != nil {
-		t.Fatalf("key file not written: %v", err)
-	}
-	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0600 {
-		t.Fatalf("expected 0600 key permission, got %o", fi.Mode().Perm())
-	}
-
-	// 删除密钥
-	rr = doJSONReq(t, h, http.MethodDelete, "/api/keys?id=id_rsa_test", nil, "")
+	// 5. POST /api/templates/reset 恢复内置 4 个模板
+	rr = doJSONReq(t, h, http.MethodPost, "/api/templates/reset", map[string]any{}, "http://127.0.0.1:8080")
 	if rr.Code != http.StatusOK {
-		t.Fatalf("delete key failed: %d", rr.Code)
+		t.Fatalf("POST /api/templates/reset failed: %d %s", rr.Code, rr.Body.String())
+	}
+	var resetResp struct {
+		Templates []config.TaskTemplate `json:"templates"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &resetResp)
+	if len(resetResp.Templates) != 4 || resetResp.Templates[0].Name != "Java / Maven 服务" {
+		t.Fatalf("unexpected templates after reset: %+v", resetResp.Templates)
 	}
 }
 
@@ -247,9 +228,9 @@ func TestDeployConcurrencyHistoryNoDeadlockAndSSEHeaders(t *testing.T) {
 	srv, h := newTestServer(t)
 
 	// 接通真实 OnLog 回调验证无自死锁（ARCH-14）
-	prevLog := logger.OnLog
-	logger.OnLog = func(line string) { hub.Broadcast(line) }
-	t.Cleanup(func() { logger.OnLog = prevLog })
+	prevLog := logger.GetOnLog()
+	logger.SetOnLog(func(line string) { srv.hub.Broadcast(line) })
+	t.Cleanup(func() { logger.SetOnLog(prevLog) })
 
 	// 配置一个仅含本机步骤的快速任务
 	cfg := config.DefaultEnvConfig("default", "测试环境", config.EnvLevelTest)
@@ -371,5 +352,167 @@ func TestPingFaviconAndProbeExistingInstance(t *testing.T) {
 	}
 	if _, ok := ProbeExistingInstance("invalid-addr"); ok {
 		t.Fatal("expected invalid address probe to return false")
+	}
+}
+
+func TestAuditFixes_EnvNotFoundCleanupOverrides(t *testing.T) {
+	srv, h := newTestServer(t)
+
+	// 1. GET /api/env?env=nonexistent 返回 404 且不自动创建文件
+	rr := doJSONReq(t, h, http.MethodGet, "/api/env?env=nonexistent", nil, "")
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for nonexistent env, got %d", rr.Code)
+	}
+	if _, err := os.Stat(filepath.Join(srv.workspaceDir, "nonexistent.json")); !os.IsNotExist(err) {
+		t.Fatal("GET /api/env?env=nonexistent must not create file")
+	}
+
+	// 2. 删除环境同步清理隔离目录
+	rr = doJSONReq(t, h, http.MethodPost, "/api/envs", map[string]any{"id": "temp-env", "name": "临时"}, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("create temp-env failed: %d", rr.Code)
+	}
+	isoDir := filepath.Join(srv.workspaceDir, "temp-env", "history")
+	_ = os.MkdirAll(isoDir, 0700)
+	_ = os.WriteFile(filepath.Join(isoDir, "dummy"), []byte("x"), 0600)
+
+	rr = doJSONReq(t, h, http.MethodDelete, "/api/envs/temp-env", nil, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("delete temp-env failed: %d", rr.Code)
+	}
+	if _, err := os.Stat(filepath.Join(srv.workspaceDir, "temp-env")); !os.IsNotExist(err) {
+		t.Fatal("expected isolated env dir to be removed on DeleteEnv")
+	}
+
+	// 3. overrides.serverIds 显式为空切片时不回退全量服务器
+	emptySrvs := []string{}
+	cfg := &config.EnvConfig{
+		Meta:    config.EnvMeta{Name: "test"},
+		Servers: []config.ServerConfig{{ID: "s1", Name: "s1", Host: "10.0.0.1", Username: "root", Password: "pwd"}},
+		Tasks: []config.TaskConfig{{
+			ID:        "t1",
+			Name:      "task1",
+			ServerIDs: []string{"s1"},
+			Steps:     []config.StepConfig{{ID: "st1", Type: config.StepLocalCmd, Command: "echo ok"}},
+		}},
+	}
+	plan, err := buildRunPlanFromRequest(cfg, "default", deployRequest{
+		TaskIDs:   []string{"t1"},
+		Overrides: map[string]deployOverride{"t1": {ServerIDs: &emptySrvs}},
+	}, 2)
+	if err != nil {
+		t.Fatalf("buildRunPlanFromRequest failed: %v", err)
+	}
+	if len(plan.Stages[0][0].Servers) != 0 {
+		t.Fatalf("expected empty serverIds override to keep 0 servers, got %d", len(plan.Stages[0][0].Servers))
+	}
+
+	// 4. POST /api/deploy/retry 非法 runId 必须直接拒绝
+	rr = doJSONReq(t, h, http.MethodPost, "/api/deploy/retry", map[string]string{"runId": "../../evil"}, "")
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected invalid retry runId to return 400, got %d", rr.Code)
+	}
+
+	// 5. 清空 listenAddr 当当前监听非默认地址时提示需要重启
+	s2 := NewServer("127.0.0.1:18080", t.TempDir())
+	rr = doJSONReq(t, s2.Handler(), http.MethodPost, "/api/settings", config.Settings{MaxWorkers: 10, ListenAddr: ""}, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("saveSettings failed: %d %s", rr.Code, rr.Body.String())
+	}
+	var stResp map[string]any
+	_ = json.Unmarshal(rr.Body.Bytes(), &stResp)
+	if restart, _ := stResp["restartRequired"].(bool); !restart {
+		t.Fatalf("expected restartRequired=true when clearing non-default listenAddr, got %+v", stResp)
+	}
+
+	// 6. POST /api/system/pick-path 并发防重入返回 409
+	srv.isPicking.Store(true)
+	rr = doJSONReq(t, h, http.MethodPost, "/api/system/pick-path?mode=folder", map[string]any{}, "")
+	srv.isPicking.Store(false)
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("expected concurrent pick-path to return 409, got %d", rr.Code)
+	}
+}
+
+func TestAuditFixes_SSEReplayAndGracefulShutdown(t *testing.T) {
+	prevLog := logger.GetOnLog()
+	t.Cleanup(func() { logger.SetOnLog(prevLog) })
+
+	srv := NewServer("127.0.0.1:0", t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	readyCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.StartContextWithReady(ctx, false, func(accessURL string) {
+			readyCh <- accessURL
+		})
+	}()
+
+	accessURL := <-readyCh
+
+	// 记录基准 seq 后广播两条日志
+	srv.hub.mu.Lock()
+	baseSeq := srv.hub.seq
+	srv.hub.mu.Unlock()
+	srv.hub.Broadcast("line-before-1")
+	srv.hub.Broadcast("line-before-2")
+
+	req, _ := http.NewRequest(http.MethodGet, accessURL+"/api/deploy/events", nil)
+	req.Header.Set("Last-Event-ID", strconv.FormatUint(baseSeq, 10))
+	resp, err := (&http.Client{}).Do(req)
+	if err != nil {
+		t.Fatalf("connect SSE failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	reader := bufio.NewReader(resp.Body)
+	var seen strings.Builder
+	for i := 0; i < 40; i++ {
+		line, rErr := reader.ReadString('\n')
+		seen.WriteString(line)
+		if strings.Contains(line, "[CONNECTED]") {
+			break
+		}
+		if rErr != nil {
+			break
+		}
+	}
+	bodyText := seen.String()
+	if !strings.Contains(bodyText, "line-before-1") || !strings.Contains(bodyText, "line-before-2") || !strings.Contains(bodyText, "[CONNECTED]") {
+		t.Fatalf("expected replayed lines and [CONNECTED], got %q", bodyText)
+	}
+
+	// 取消服务 Context 时，即使有活跃 SSE 长连接也应立刻完成停机（远小于 3s）
+	shutStart := time.Now()
+	cancel()
+	if sErr := <-errCh; sErr != nil {
+		t.Fatalf("StartContextWithReady returned error: %v", sErr)
+	}
+	if time.Since(shutStart) > time.Second {
+		t.Fatalf("expected graceful shutdown with active SSE within 1s, took %v", time.Since(shutStart))
+	}
+}
+
+func TestSSEHubRingBufferOverflowReplay(t *testing.T) {
+	h := newSSEHub()
+	for i := 1; i <= sseHistoryLimit+100; i++ {
+		h.Broadcast("msg-" + strconv.Itoa(i))
+	}
+	ch := make(chan sseMessage, 16)
+	// 从溢出后倒数第 5 条之后订阅，应精确补发最后 5 条
+	since := uint64(sseHistoryLimit + 100 - 5)
+	replay, curSeq := h.subscribe(ch, since, true)
+	defer h.unregister(ch)
+
+	if curSeq != uint64(sseHistoryLimit+100) {
+		t.Fatalf("expected curSeq=%d, got %d", sseHistoryLimit+100, curSeq)
+	}
+	if len(replay) != 5 {
+		t.Fatalf("expected 5 replayed messages after overflow, got %d", len(replay))
+	}
+	if replay[0].data != "msg-4192" || replay[4].data != "msg-4196" {
+		t.Fatalf("unexpected ring replay range: first=%q last=%q", replay[0].data, replay[4].data)
 	}
 }

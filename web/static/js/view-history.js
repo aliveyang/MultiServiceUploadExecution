@@ -11,14 +11,14 @@ function renderHistoryView(root) {
         : `<span class="badge badge-danger">失败</span>`;
 
     return `
-      <div class="task-row" style="cursor:pointer" data-open-run="${esc(h.id)}">
+      <div class="task-row hist-row" data-status="${esc(h.status)}" style="cursor:pointer" data-open-run="${esc(h.id)}">
         <div class="task-main">
           <div class="task-title-line">
-            <strong class="mono">#${esc(h.id)}</strong>
+            <strong class="mono num">#${esc(h.id)}</strong>
             ${badge}
             <span class="field-hint">${esc((h.taskNames || []).join('、') || '发布批次')}</span>
           </div>
-          <div class="task-meta">
+          <div class="task-meta num">
             <span>${fmtTime(h.start)}</span>
             <span>节点：成功 ${h.successNodes}/${h.totalNodes}${h.failedNodes ? ' · 失败 ' + h.failedNodes : ''}</span>
             <span>耗时 ${fmtMs(h.durationMs)}</span>
@@ -67,10 +67,12 @@ async function openHistoryDetailModal(runId) {
     const res = await API.historyDetail(runId, state.activeEnv);
     state.run = res.run;
     state.runLogs = res.logs || {};
+    if (typeof assignInitialLogSeqs === 'function') assignInitialLogSeqs(state.runLogs);
     state.runProgress = {};
     state.viewingHistory = true;
     state.selectedNodeKey = '__all__';
     state.selectedStepId = '';
+    if (typeof resetExecRenderState === 'function') resetExecRenderState();
     navigate('execution');
   } catch (e) {
     toast('加载批次详情失败：' + e.message, 'err');

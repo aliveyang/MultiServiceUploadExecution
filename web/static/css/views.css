@@ -106,7 +106,75 @@
   color: var(--danger);
 }
 
-/* 积木步骤卡片 */
+/* 任务工具栏、流水线链与模板卡片 */
+.task-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
+  flex-wrap: wrap;
+}
+.task-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 210px;
+}
+.task-search-ic {
+  position: absolute;
+  left: 9px;
+  color: var(--text-3);
+  pointer-events: none;
+  display: inline-flex;
+}
+.task-search .input {
+  height: 30px;
+  padding-left: 28px;
+  font-size: 12.5px;
+}
+.step-chain {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.step-chip {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+}
+.step-chain-sep {
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.tpl-card {
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s;
+}
+.tpl-card:hover {
+  border-color: var(--primary);
+  background: var(--surface-hover);
+}
+.tpl-card-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* 积木步骤卡片（按类型显示左侧语义色条） */
 .step-list {
   display: flex;
   flex-direction: column;
@@ -114,6 +182,7 @@
 }
 .step-card {
   border: 1px solid var(--border);
+  border-left: 3px solid var(--primary);
   border-radius: var(--radius-md);
   background: var(--surface);
   padding: 12px 14px;
@@ -121,6 +190,10 @@
   flex-direction: column;
   gap: 10px;
 }
+.step-card[data-step-type="local_cmd"] { border-left-color: #2563eb; }
+.step-card[data-step-type="upload"] { border-left-color: #0f766e; }
+.step-card[data-step-type="remote_cmd"] { border-left-color: #d97706; }
+.step-card[data-step-type="health_check"] { border-left-color: #16a34a; }
 .step-card.is-off { opacity: 0.6; background: var(--surface-2); }
 .step-card.is-dragging { opacity: 0.45; border-style: dashed; border-color: var(--primary); }
 .step-hd {
@@ -267,7 +340,23 @@
 }
 
 /* 深色日志终端区（全场唯一暗色块） */
+.exec-summary-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+  margin-top: 8px;
+}
+.exec-summary-fill {
+  height: 100%;
+  background: var(--primary);
+  transition: width 0.2s ease-out;
+}
+.exec-summary-fill.is-ok { background: var(--ok); }
+.exec-summary-fill.is-fail { background: var(--danger); }
+
 .term-panel {
+  position: relative;
   background: var(--term-bg);
   color: var(--term-text);
   border-radius: var(--radius-md);
@@ -278,7 +367,7 @@
   overflow: hidden;
 }
 .term-hd {
-  padding: 10px 14px;
+  padding: 8px 14px;
   background: var(--term-surface);
   border-bottom: 1px solid var(--term-border);
   display: flex;
@@ -286,6 +375,54 @@
   justify-content: space-between;
   gap: 10px;
   font-size: 12.5px;
+  flex-wrap: wrap;
+}
+.term-tools {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.term-filter-btn {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  border-radius: 5px;
+  border: 1px solid var(--term-border);
+  background: transparent;
+  color: var(--term-muted);
+  cursor: pointer;
+}
+.term-filter-btn.is-active {
+  background: rgba(20, 184, 166, 0.2);
+  border-color: var(--primary);
+  color: #fff;
+}
+.term-search {
+  height: 26px;
+  width: 148px;
+  padding: 0 8px;
+  font-size: 12px;
+  border-radius: 5px;
+  border: 1px solid var(--term-border);
+  background: rgba(15, 23, 42, 0.6);
+  color: var(--term-text);
+}
+.term-search::placeholder { color: var(--term-muted); }
+.term-scroll-btn {
+  position: absolute;
+  right: 16px;
+  bottom: 14px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--term-border);
+  background: var(--term-surface);
+  color: #fff;
+  font-size: 12px;
+  cursor: pointer;
+  box-shadow: var(--shadow-md);
+  z-index: 5;
 }
 .term-bd {
   flex: 1;
@@ -316,14 +453,12 @@
   font-size: 13px;
 }
 
-.detect-item {
-  padding: 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  display: flex;
-  align-items: center;
-  gap: 10px;
+.hist-row {
+  border-left: 3px solid transparent;
 }
+.hist-row[data-status="success"] { border-left-color: var(--ok); }
+.hist-row[data-status="failed"] { border-left-color: var(--danger); }
+.hist-row[data-status="canceled"] { border-left-color: var(--warn); }
 
 @media (max-width: 960px) {
   .guide-steps { grid-template-columns: 1fr; }

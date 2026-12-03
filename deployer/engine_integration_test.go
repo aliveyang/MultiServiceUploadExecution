@@ -221,12 +221,12 @@ func TestEndToEndEngineWithMockSSH(t *testing.T) {
 	workDir := t.TempDir()
 	targetDir := filepath.Join(workDir, "target")
 	_ = os.MkdirAll(targetDir, 0755)
-	jarPath := filepath.Join(targetDir, "ifrs9-app-1.0.jar")
+	jarPath := filepath.Join(targetDir, "demo-app-1.0.jar")
 	_ = os.WriteFile(jarPath, []byte("fake-jar-content-123456"), 0644)
 
-	remoteDir := "opt/ifrs9"
-	_ = os.MkdirAll(filepath.Join(mock.rootDir, "opt", "ifrs9"), 0755)
-	_ = os.WriteFile(filepath.Join(mock.rootDir, "opt", "ifrs9", "ifrs9-app-1.0.jar"), []byte("old-jar"), 0644)
+	remoteDir := "opt/demo"
+	_ = os.MkdirAll(filepath.Join(mock.rootDir, "opt", "demo"), 0755)
+	_ = os.WriteFile(filepath.Join(mock.rootDir, "opt", "demo", "demo-app-1.0.jar"), []byte("old-jar"), 0644)
 
 	srv2 := config.ServerConfig{
 		ID: "srv-2", Name: "Mock测试机2", Host: mock2.host, Port: mock2.port,
@@ -237,14 +237,14 @@ func TestEndToEndEngineWithMockSSH(t *testing.T) {
 
 	task := config.TaskConfig{
 		ID:        "task-app",
-		Name:      "ifrs9-app",
+		Name:      "demo-app",
 		Category:  config.CategoryJava,
 		WorkDir:   workDir,
 		ServerIDs: []string{"srv-1", "srv-2"},
 		Steps: []config.StepConfig{
 			{ID: "st-local", Type: config.StepLocalCmd, Name: "本地校验", Command: "echo building-app"},
 			{ID: "st-upload", Type: config.StepUpload, Name: "上传JAR", LocalPath: "target/*.jar", RemotePath: remoteDir + "/", BackupRemote: true},
-			{ID: "st-remote", Type: config.StepRemoteCmd, Name: "重启应用", Command: "restart-ifrs9-app"},
+			{ID: "st-remote", Type: config.StepRemoteCmd, Name: "重启应用", Command: "restart-demo-app"},
 			{ID: "st-health", Type: config.StepHealthCheck, Name: "健康检查", CheckMode: "http", CheckURL: fmt.Sprintf("http://127.0.0.1:%d/health", hPort), TimeoutSec: 5, IntervalSec: 1},
 		},
 	}
@@ -281,10 +281,10 @@ func TestEndToEndEngineWithMockSSH(t *testing.T) {
 	}
 
 	// 验证旧包已自动生成 .bak.* 备份
-	entries, _ := os.ReadDir(filepath.Join(mock.rootDir, "opt", "ifrs9"))
+	entries, _ := os.ReadDir(filepath.Join(mock.rootDir, "opt", "demo"))
 	hasBak := false
 	for _, e := range entries {
-		if strings.Contains(e.Name(), "ifrs9-app-1.0.jar.bak.") {
+		if strings.Contains(e.Name(), "demo-app-1.0.jar.bak.") {
 			hasBak = true
 		}
 	}
@@ -370,5 +370,97 @@ func TestStageCircuitBreakerFallbackAndRetry(t *testing.T) {
 	}
 	if retryRec.Status != StatusSuccess || retryRec.TotalNodes != 1 || retryRec.SuccessNodes != 1 {
 		t.Fatalf("expected retry to run only the 1 failed node and succeed, got %+v", retryRec)
+	}
+}
+
+func TestSFTPSingleFileCleanAndBackup(t *testing.T) {
+	mock := startMockSSHServer(t)
+	srvCfg := config.ServerConfig{
+		ID: "srv-1", Name: "Mock", Host: mock.host, Port: mock.port,
+		Username: "tester", AuthType: "password", Password: "secret", HostKeyFingerprint: mock.fingerprint,
+	}
+
+	client, err := NewSSHClientContext(context.Background(), srvCfg, nil)
+	if err != nil {
+		t.Fatalf("NewSSHClientContext failed: %v", err)
+	}
+	defer client.Close()
+
+	uploader, err := NewSFTPUploader(client, nil)
+	if err != nil {
+		t.Fatalf("NewSFTPUploader failed: %v", err)
+	}
+	defer uploader.Close()
+
+	workDir := t.TempDir()
+	localFile := filepath.Join(workDir, "app.jar")
+	if err := os.WriteFile(localFile, []byte("new-jar-bytes"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	remoteSub := filepath.Join(mock.rootDir, "opt", "single")
+	_ = os.MkdirAll(remoteSub, 0755)
+	_ = os.WriteFile(filepath.Join(remoteSub, "app.jar"), []byte("old-jar-bytes"), 0644)
+
+	_, err = uploader.UploadStepContext(context.Background(), UploadStepOptions{
+		LocalPath:    localFile,
+		RemotePath:   "opt/single/app.jar",
+		CleanRemote:  true,
+		BackupRemote: true,
+	})
+	if err != nil {
+		t.Fatalf("UploadStepContext failed: %v", err)
+	}
+
+	entries, _ := os.ReadDir(remoteSub)
+	hasBak := false
+	for _, e := range entries {
+		if strings.Contains(e.Name(), "app.jar.bak.") {
+			hasBak = true
+		}
+	}
+	if !hasBak {
+		t.Fatalf("expected .bak.* backup file when single-file CleanRemote+BackupRemote are both enabled, got %v", entries)
+	}
+	got, err := os.ReadFile(filepath.Join(remoteSub, "app.jar"))
+	if err != nil || string(got) != "new-jar-bytes" {
+		t.Fatalf("expected updated remote file content, got %q (err=%v)", string(got), err)
+	}
+}
+
+func TestBuildRetryPlanPreservesStagesAndOverrides(t *testing.T) {
+	cfg := &config.EnvConfig{
+		Meta: config.EnvMeta{Name: "测试"},
+		Servers: []config.ServerConfig{
+			{ID: "srv-1", Name: "机1", Host: "10.0.0.1", Username: "root", Password: "p"},
+			{ID: "srv-override", Name: "临时机", Host: "10.0.0.2", Username: "root", Password: "p"},
+		},
+		Tasks: []config.TaskConfig{
+			{ID: "t1", Name: "任务1", ServerIDs: []string{"srv-1"}},
+			{ID: "t2", Name: "任务2", ServerIDs: []string{"srv-1"}},
+		},
+	}
+
+	prev := &RunRecord{
+		EnvID: "test",
+		Nodes: []NodeRecord{
+			{NodeKey: "t1@srv-override", TaskID: "t1", ServerID: "srv-override", StageIndex: 0, Status: StatusFailed},
+			{NodeKey: "t1@srv-1", TaskID: "t1", ServerID: "srv-1", StageIndex: 0, Status: StatusOK},
+			{NodeKey: "t2@srv-1", TaskID: "t2", ServerID: "srv-1", StageIndex: 1, Status: StatusCanceled},
+		},
+	}
+
+	plan, err := BuildRetryPlan(cfg, prev, 4)
+	if err != nil {
+		t.Fatalf("BuildRetryPlan failed: %v", err)
+	}
+	if len(plan.Stages) != 2 {
+		t.Fatalf("expected 2 preserved stages, got %d", len(plan.Stages))
+	}
+	if plan.Stages[0][0].Task.ID != "t1" || len(plan.Stages[0][0].Servers) != 1 || plan.Stages[0][0].Servers[0].ID != "srv-override" {
+		t.Fatalf("expected stage 0 to keep override server srv-override, got %+v", plan.Stages[0][0])
+	}
+	if plan.Stages[1][0].Task.ID != "t2" || len(plan.Stages[1][0].Servers) != 1 || plan.Stages[1][0].Servers[0].ID != "srv-1" {
+		t.Fatalf("expected stage 1 to preserve t2 on srv-1, got %+v", plan.Stages[1][0])
 	}
 }

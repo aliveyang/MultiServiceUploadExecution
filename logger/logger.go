@@ -39,6 +39,21 @@ type Logger struct {
 
 var defaultLogger = &Logger{out: os.Stdout}
 
+// SetOnLog 线程安全地设置全局日志回调
+func SetOnLog(fn func(line string)) {
+	defaultLogger.mu.Lock()
+	OnLog = fn
+	defaultLogger.mu.Unlock()
+}
+
+// GetOnLog 线程安全地读取当前全局日志回调
+func GetOnLog() func(line string) {
+	defaultLogger.mu.Lock()
+	fn := OnLog
+	defaultLogger.mu.Unlock()
+	return fn
+}
+
 // SetOutput 动态更新全局日志输出目标（用于 GUI 子系统下重新绑定附加的控制台输出）
 func SetOutput(w io.Writer) {
 	if w == nil {

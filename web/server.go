@@ -52,18 +52,28 @@ type Server struct {
 	workspaceDir string
 	currentEnv   string
 	envMu        sync.RWMutex
+	configMu     sync.RWMutex
 	addr         string
 	isDeploying  atomic.Bool
+	isPicking    atomic.Bool
 	deployMu     sync.Mutex
+	baseCtx      context.Context
 	deployCancel context.CancelFunc
 
-	runMu       sync.RWMutex
-	currentRun  *deployer.RunRecord
-	currentLogs map[string][]deployer.StepLogPayload
+	shutdownCh   chan struct{}
+	shutdownOnce sync.Once
 
-	history    *historyStore
-	settingsMu sync.RWMutex
-	config.Settings
+	hub *SSEHub
+
+	runMu          sync.RWMutex
+	currentRun     *deployer.RunRecord
+	currentNodeIdx map[string]int
+	currentLogs    map[string][]deployer.StepLogPayload
+
+	history     *historyStore
+	settingsMu  sync.RWMutex
+	templatesMu sync.Mutex
+	settings    config.Settings
 }
 
 // NewServer 创建 Web 控制台服务，并自动确保环境目录与默认环境就绪
@@ -72,15 +82,18 @@ func NewServer(addr, workspaceDir string) *Server {
 	_ = config.EnsureWorkspaceDir(wsDir)
 
 	s := &Server{
-		addr:         addr,
-		workspaceDir: wsDir,
-		currentEnv:   config.DefaultEnvID,
-		currentLogs:  make(map[string][]deployer.StepLogPayload),
+		addr:           addr,
+		workspaceDir:   wsDir,
+		currentEnv:     config.DefaultEnvID,
+		shutdownCh:     make(chan struct{}),
+		hub:            newSSEHub(),
+		currentNodeIdx: make(map[string]int),
+		currentLogs:    make(map[string][]deployer.StepLogPayload),
 	}
-	s.history = newHistoryStore(func() string { return s.workspaceDir })
+	s.history = newHistoryStore(s.workspaceDir)
 
 	if st, err := config.LoadSettings(wsDir); err == nil && st != nil {
-		s.Settings = *st
+		s.settings = *st
 		if config.IsValidEnvID(st.ActiveEnv) {
 			if _, statErr := os.Stat(filepath.Join(wsDir, st.ActiveEnv+".json")); statErr == nil {
 				s.currentEnv = st.ActiveEnv
@@ -152,6 +165,8 @@ func checkLocalOrigin(r *http.Request) bool {
 	return true
 }
 
+const maxRequestBodyBytes = 4 << 20 // 4MB 请求体上限，防止恶意大包 OOM
+
 func csrfMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
@@ -159,6 +174,9 @@ func csrfMiddleware(next http.Handler) http.Handler {
 			if !checkLocalOrigin(r) {
 				http.Error(w, "Forbidden: Cross-origin request rejected (CSRF protection)", http.StatusForbidden)
 				return
+			}
+			if r.Body != nil {
+				r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 			}
 		}
 		next.ServeHTTP(w, r)
@@ -186,12 +204,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/env/export", s.handleExportEnv)
 	mux.HandleFunc("POST /api/env/import", s.handleImportEnv)
 
-	// 服务器测通与密钥库
+	// 服务器测通
 	mux.HandleFunc("POST /api/servers/test", s.handleTestServer)
-	mux.HandleFunc("/api/keys", s.handleKeys)
 
-	// 本地项目智能扫描识别
-	mux.HandleFunc("POST /api/project/detect", s.handleProjectDetect)
+	// 发布任务模板管理
+	mux.HandleFunc("GET /api/templates", s.handleListTemplates)
+	mux.HandleFunc("PUT /api/templates", s.handleSaveTemplates)
+	mux.HandleFunc("POST /api/templates/reset", s.handleResetTemplates)
 
 	// 发布执行、重试、中止与状态流
 	mux.HandleFunc("POST /api/deploy", s.handleDeploy)
@@ -204,7 +223,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/history", s.handleHistoryList)
 	mux.HandleFunc("GET /api/history/{id}", s.handleHistoryDetail)
 	mux.HandleFunc("POST /api/system/pick-path", s.handlePickPath)
-	mux.HandleFunc("/api/settings", s.handleSettings)
+	mux.HandleFunc("GET /api/settings", s.handleGetSettings)
+	mux.HandleFunc("POST /api/settings", s.handleSaveSettings)
 	mux.HandleFunc("GET /api/ping", s.handlePing)
 
 	return csrfMiddleware(mux)
@@ -226,18 +246,29 @@ func FaviconICO() []byte {
 	return data
 }
 
+func formatAccessURL(host, port string) string {
+	h := strings.Trim(strings.TrimSpace(host), "[]")
+	switch strings.ToLower(h) {
+	case "", "0.0.0.0", "::", "127.0.0.1", "::1", "localhost":
+		return fmt.Sprintf("http://localhost:%s", port)
+	default:
+		return fmt.Sprintf("http://%s", net.JoinHostPort(h, port))
+	}
+}
+
 // ProbeExistingInstance 探测指定地址是否已有运行中的 EasyDeploy 实例；若命中则返回可访问 URL
 func ProbeExistingInstance(addr string) (string, bool) {
 	host, port, err := net.SplitHostPort(strings.TrimSpace(addr))
 	if err != nil || port == "" {
 		return "", false
 	}
-	switch host {
+	probeHost := host
+	switch probeHost {
 	case "", "0.0.0.0", "::", "[::]":
-		host = "127.0.0.1"
+		probeHost = "127.0.0.1"
 	}
 
-	probeURL := fmt.Sprintf("http://%s/api/ping", net.JoinHostPort(host, port))
+	probeURL := fmt.Sprintf("http://%s/api/ping", net.JoinHostPort(probeHost, port))
 	client := &http.Client{Timeout: 500 * time.Millisecond}
 	resp, err := client.Get(probeURL)
 	if err != nil {
@@ -254,7 +285,7 @@ func ProbeExistingInstance(addr string) (string, bool) {
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil || payload.App != "easydeploy" {
 		return "", false
 	}
-	return fmt.Sprintf("http://localhost:%s", port), true
+	return formatAccessURL(host, port), true
 }
 
 // StartContext 启动 HTTP 服务，支持外部 Context 优雅停机
@@ -264,9 +295,9 @@ func (s *Server) StartContext(ctx context.Context, autoOpen bool) error {
 
 // StartContextWithReady 启动 HTTP 服务，监听就绪后回调 onReady，支持外部 Context 优雅停机
 func (s *Server) StartContextWithReady(ctx context.Context, autoOpen bool, onReady func(accessURL string)) error {
-	logger.OnLog = func(line string) {
-		hub.Broadcast(line)
-	}
+	s.deployMu.Lock()
+	s.baseCtx = ctx
+	s.deployMu.Unlock()
 
 	handler := s.Handler()
 	listener, err := net.Listen("tcp", s.addr)
@@ -275,7 +306,8 @@ func (s *Server) StartContextWithReady(ctx context.Context, autoOpen bool, onRea
 	}
 
 	actualAddr := listener.Addr().String()
-	accessURL := fmt.Sprintf("http://localhost:%d", listener.Addr().(*net.TCPAddr).Port)
+	tcpAddr := listener.Addr().(*net.TCPAddr)
+	accessURL := formatAccessURL(tcpAddr.IP.String(), fmt.Sprintf("%d", tcpAddr.Port))
 	logger.Success("发布台已在本地启动: %s (监听 %s)", accessURL, actualAddr)
 
 	if onReady != nil {
@@ -292,7 +324,10 @@ func (s *Server) StartContextWithReady(ctx context.Context, autoOpen bool, onRea
 		}()
 	}
 
-	httpSrv := &http.Server{Handler: handler}
+	httpSrv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 	stopMonitor := make(chan struct{})
 	shutdownDone := make(chan struct{})
 	go func() {
@@ -302,6 +337,11 @@ func (s *Server) StartContextWithReady(ctx context.Context, autoOpen bool, onRea
 		case <-stopMonitor:
 			return
 		}
+		s.shutdownOnce.Do(func() {
+			if s.shutdownCh != nil {
+				close(s.shutdownCh)
+			}
+		})
 		s.deployMu.Lock()
 		if s.deployCancel != nil {
 			s.deployCancel()

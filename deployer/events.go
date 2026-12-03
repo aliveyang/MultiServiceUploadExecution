@@ -73,6 +73,20 @@ type RunRecord struct {
 	Nodes        []NodeRecord `json:"nodes"`
 }
 
+// Clone 返回 RunRecord 的深拷贝副本
+func (r *RunRecord) Clone() *RunRecord {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	cp.Nodes = make([]NodeRecord, len(r.Nodes))
+	for i := range r.Nodes {
+		cp.Nodes[i] = r.Nodes[i]
+		cp.Nodes[i].Steps = append([]StepRecord(nil), r.Nodes[i].Steps...)
+	}
+	return &cp
+}
+
 // NodeStartedPayload 节点开始事件载荷
 type NodeStartedPayload struct {
 	NodeKey string `json:"nodeKey"`
