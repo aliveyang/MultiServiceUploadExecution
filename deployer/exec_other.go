@@ -10,6 +10,10 @@ import (
 	"time"
 )
 
+func decodeGBK(b []byte) (string, bool) {
+	return "", false
+}
+
 func configureLocalCmd(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = 2 * time.Second

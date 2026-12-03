@@ -19,7 +19,6 @@ import (
 	"multi-service-deploy/logger"
 
 	"golang.org/x/crypto/ssh"
-	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 // ExecuteLocalCommandContext 在本地执行命令（无额外目录与行回调）
@@ -402,13 +401,13 @@ func streamOutputFn(r io.Reader, emit func(string)) {
 	}
 }
 
-// decodeConsoleBytes 编码兜底转码：合法 UTF-8 直接放行；非 UTF-8 字节按 GBK 解码
+// decodeConsoleBytes 编码兜底转码：合法 UTF-8 直接放行；非 UTF-8 字节在 Windows 下按 GBK (CP936) 解码
 func decodeConsoleBytes(b []byte) string {
 	if utf8.Valid(b) {
 		return string(b)
 	}
-	if decoded, err := simplifiedchinese.GBK.NewDecoder().Bytes(b); err == nil {
-		return string(decoded)
+	if decoded, ok := decodeGBK(b); ok {
+		return decoded
 	}
 	return string(b)
 }

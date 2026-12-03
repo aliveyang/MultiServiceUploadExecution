@@ -15,7 +15,7 @@
 
 ```bash
 # 1. 构建 Windows 无黑框单文件二进制
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -H=windowsgui" -o deploy.exe .
+CGO_ENABLED=0 go build -trimpath -buildvcs=false -tags=nethttpomithttp2 -ldflags="-s -w -H=windowsgui" -o deploy.exe .
 
 # 2. 双击或直接运行（在系统托盘后台启动并打开控制台 http://127.0.0.1:8080）
 ./deploy.exe

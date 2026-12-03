@@ -9,7 +9,7 @@ on:
       tag_name:
         description: '发布版本号 Tag（例如 v2.0.0）'
         required: true
-        default: 'v2.0.0'
+        default: 'v2.0.1'
 
 permissions:
   contents: write
@@ -64,13 +64,13 @@ jobs:
           for target in "linux:amd64" "windows:amd64" "darwin:arm64"; do
             IFS=":" read -r GOOS GOARCH <<< "$target"
             echo "  -> go vet (${GOOS}/${GOARCH})"
-            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go vet ./...
+            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go vet -tags=nethttpomithttp2 ./...
           done
 
       - name: Run test suite
         run: |
           echo "==> Running full test suite..."
-          go test -count=1 -v ./...
+          go test -count=1 -tags=nethttpomithttp2 -v ./...
 
   build:
     name: Build (${{ matrix.goos }}/${{ matrix.goarch }})
@@ -133,7 +133,8 @@ jobs:
           fi
 
           echo "==> Compiling ${GOOS}/${GOARCH} (${TAG})..."
-          CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath \
+          CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath -buildvcs=false \
+            -tags=nethttpomithttp2 \
             -ldflags="${LDFLAGS}" \
             -o "${BUILD_TMP}/${BIN_NAME}" .
 

@@ -11,11 +11,10 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"multi-service-deploy/config"
 	"multi-service-deploy/logger"
-
-	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 type safeBuffer struct {
@@ -86,15 +85,27 @@ func TestExecuteLocalCommandEnvContext(t *testing.T) {
 }
 
 func TestDecodeConsoleBytes(t *testing.T) {
-	gbkBytes, err := simplifiedchinese.GBK.NewEncoder().Bytes([]byte("部署完成，服务重启成功"))
-	if err != nil {
-		t.Fatalf("GBK encode failed: %v", err)
-	}
-	if got := decodeConsoleBytes(gbkBytes); got != "部署完成，服务重启成功" {
-		t.Errorf("GBK decode failed, got %q", got)
+	gbkBytes := []byte{0xb2, 0xbf, 0xca, 0xf0, 0xcd, 0xea, 0xb3, 0xc9, 0xa3, 0xac, 0xb7, 0xfe, 0xce, 0xf1, 0xd6, 0xd8, 0xc6, 0xf4, 0xb3, 0xc9, 0xb9, 0xa6}
+	if runtime.GOOS == "windows" {
+		if got := decodeConsoleBytes(gbkBytes); got != "部署完成，服务重启成功" {
+			t.Errorf("GBK decode failed, got %q", got)
+		}
+		if got := decodeConsoleBytes([]byte{0xb2, 0xbf, 0x00, 0xca, 0xf0}); got != "部\x00署" {
+			t.Errorf("GBK with embedded NUL failed, got %q", got)
+		}
+		if got := decodeConsoleBytes([]byte{0xff, 0xfe}); got == "" || !utf8.ValidString(got) {
+			t.Errorf("invalid GBK fallback failed, got %q", got)
+		}
+	} else {
+		if got := decodeConsoleBytes(gbkBytes); got != string(gbkBytes) {
+			t.Errorf("non-windows GBK fallback failed, got %q", got)
+		}
 	}
 	if got := decodeConsoleBytes([]byte("中文UTF-8输出")); got != "中文UTF-8输出" {
 		t.Errorf("UTF-8 passthrough failed, got %q", got)
+	}
+	if got := decodeConsoleBytes(nil); got != "" {
+		t.Errorf("empty slice decode failed, got %q", got)
 	}
 }
 
