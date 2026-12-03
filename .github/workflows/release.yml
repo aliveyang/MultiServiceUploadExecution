@@ -7,17 +7,23 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: '发布版本号 Tag（例如 v1.0.0）'
+        description: '发布版本号 Tag（例如 v2.0.0）'
         required: true
-        default: 'v1.0.0'
+        default: 'v2.0.0'
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  build-and-release:
-    name: Build & Publish Release
+  verify:
+    name: Verify & Test
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.vars.outputs.TAG }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -28,7 +34,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: 'go.mod'
-          check-latest: true
+          cache: true
 
       - name: Resolve Release Tag
         id: vars
@@ -44,38 +50,141 @@ jobs:
           echo "TAG=${TAG}" >> $GITHUB_OUTPUT
           echo "Release target version: ${TAG}"
 
-      - name: Verify Code Quality & Tests
+      - name: Check formatting & cross-platform vet
         run: |
-          echo "==> Running static analysis (go vet)..."
-          go vet ./...
+          echo "==> Checking gofmt..."
+          UNFMT=$(gofmt -l .)
+          if [ -n "$UNFMT" ]; then
+            echo "Files not formatted:"
+            echo "$UNFMT"
+            exit 1
+          fi
+
+          echo "==> Running cross-platform go vet..."
+          for target in "linux:amd64" "windows:amd64" "darwin:arm64"; do
+            IFS=":" read -r GOOS GOARCH <<< "$target"
+            echo "  -> go vet (${GOOS}/${GOARCH})"
+            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go vet ./...
+          done
+
+      - name: Run test suite
+        run: |
           echo "==> Running full test suite..."
-          go test -v ./...
+          go test -count=1 -v ./...
 
-      - name: Build Windows Single Binary
+  build:
+    name: Build (${{ matrix.goos }}/${{ matrix.goarch }})
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - goos: windows
+            goarch: amd64
+            ext: .exe
+            archive: zip
+          - goos: windows
+            goarch: arm64
+            ext: .exe
+            archive: zip
+          - goos: linux
+            goarch: amd64
+            ext: ""
+            archive: tar.gz
+          - goos: linux
+            goarch: arm64
+            ext: ""
+            archive: tar.gz
+          - goos: darwin
+            goarch: amd64
+            ext: ""
+            archive: tar.gz
+          - goos: darwin
+            goarch: arm64
+            ext: ""
+            archive: tar.gz
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Build & Package Binary
         run: |
-          TAG="${{ steps.vars.outputs.TAG }}"
+          TAG="${{ needs.verify.outputs.tag }}"
+          GOOS="${{ matrix.goos }}"
+          GOARCH="${{ matrix.goarch }}"
+          EXT="${{ matrix.ext }}"
+          ARCHIVE_TYPE="${{ matrix.archive }}"
+
+          BUILD_TMP="build_${GOOS}_${GOARCH}"
           DIST_DIR="${GITHUB_WORKSPACE:-$PWD}/dist"
-          mkdir -p "${DIST_DIR}"
+          mkdir -p "${BUILD_TMP}" "${DIST_DIR}"
 
-          echo "==> Compiling for windows/amd64..."
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath \
-            -ldflags="-s -w -H=windowsgui -X 'main.Version=${TAG}'" \
-            -o "${DIST_DIR}/deploy.exe" .
+          BIN_NAME="deploy${EXT}"
+          LDFLAGS="-s -w -X 'main.Version=${TAG}'"
+          if [ "${GOOS}" = "windows" ]; then
+            LDFLAGS="${LDFLAGS} -H=windowsgui"
+          fi
 
-      - name: Generate Checksums
+          echo "==> Compiling ${GOOS}/${GOARCH} (${TAG})..."
+          CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath \
+            -ldflags="${LDFLAGS}" \
+            -o "${BUILD_TMP}/${BIN_NAME}" .
+
+          ARCHIVE_NAME="easydeploy_${TAG}_${GOOS}_${GOARCH}.${ARCHIVE_TYPE}"
+          if [ "${ARCHIVE_TYPE}" = "zip" ]; then
+            (cd "${BUILD_TMP}" && zip -q -r "${DIST_DIR}/${ARCHIVE_NAME}" "${BIN_NAME}")
+          else
+            chmod +x "${BUILD_TMP}/${BIN_NAME}"
+            tar -czf "${DIST_DIR}/${ARCHIVE_NAME}" -C "${BUILD_TMP}" "${BIN_NAME}"
+          fi
+
+          ls -lh "${DIST_DIR}/${ARCHIVE_NAME}"
+
+      - name: Upload Package Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/easydeploy_*
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: Publish GitHub Release
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download All Platform Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify Packages & Generate Checksums
         run: |
-          echo "==> Computing SHA256 checksums..."
-          DIST_DIR="${GITHUB_WORKSPACE:-$PWD}/dist"
-          cd "${DIST_DIR}"
-          rm -f checksums.txt
-          sha256sum deploy.exe > checksums.txt
+          cd dist
+          PKG_COUNT=$(ls -1 easydeploy_* | wc -l)
+          echo "==> Found ${PKG_COUNT} package(s):"
+          ls -lh easydeploy_*
+          if [ "${PKG_COUNT}" -ne 6 ]; then
+            echo "Expected 6 platform packages, got ${PKG_COUNT}"
+            exit 1
+          fi
+          sha256sum easydeploy_* | sort -k2 > checksums.txt
           cat checksums.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.vars.outputs.TAG }}
-          name: Release ${{ steps.vars.outputs.TAG }}
+          tag_name: ${{ needs.verify.outputs.tag }}
+          name: Release ${{ needs.verify.outputs.tag }}
           files: |
             dist/*
           draft: false
