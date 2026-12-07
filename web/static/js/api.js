@@ -36,6 +36,8 @@ const API = {
   importEnv: (cfg, env) => API.req('POST', '/api/env/import' + (env ? '?env=' + encodeURIComponent(env) : ''), cfg),
 
   testServer: (server, env) => API.req('POST', '/api/servers/test' + (env ? '?env=' + encodeURIComponent(env) : ''), { server }),
+  listServerEnv: (server, env) => API.req('POST', '/api/servers/env/list' + (env ? '?env=' + encodeURIComponent(env) : ''), { server }),
+  applyServerEnv: (payload, env) => API.req('POST', '/api/servers/env/apply' + (env ? '?env=' + encodeURIComponent(env) : ''), payload),
 
   templates: () => API.req('GET', '/api/templates'),
   saveTemplates: templates => API.req('PUT', '/api/templates', { templates }),

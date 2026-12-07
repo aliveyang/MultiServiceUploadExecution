@@ -558,7 +558,7 @@ func normalizeRemoteCommand(command string) string {
 }
 
 func wrapRemoteCommandWithProfile(cmd string) string {
-	return "for __f in /etc/profile \"$HOME/.bash_profile\" \"$HOME/.bash_login\" \"$HOME/.profile\"; do [ -r \"$__f\" ] && . \"$__f\" >/dev/null 2>&1 || true; done\n" + cmd
+	return "for __f in /etc/profile \"$HOME/.bash_profile\" \"$HOME/.bash_login\" \"$HOME/.profile\" \"$HOME/.easydeploy_env\"; do [ -r \"$__f\" ] && . \"$__f\" >/dev/null 2>&1 || true; done\n" + cmd
 }
 
 // ExecuteRemoteCommandContext 在远端服务器执行命令（默认加载登录环境，支持实时流式回调与 Context 中断）

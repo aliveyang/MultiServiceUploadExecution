@@ -253,6 +253,11 @@ func TestExpandLocalPathAndRemoteNormalization(t *testing.T) {
 	if !strings.Contains(wrapped, "/etc/profile") || !strings.Contains(wrapped, norm) {
 		t.Fatalf("unexpected profile wrapper: %q", wrapped)
 	}
+	profIdx := strings.Index(wrapped, `"$HOME/.profile"`)
+	easyIdx := strings.Index(wrapped, `"$HOME/.easydeploy_env"`)
+	if profIdx < 0 || easyIdx < 0 || easyIdx <= profIdx {
+		t.Fatalf("expected $HOME/.easydeploy_env after $HOME/.profile in profile wrapper, got %q", wrapped)
+	}
 }
 
 func TestExecuteLocalMultiLineStatePropagation(t *testing.T) {

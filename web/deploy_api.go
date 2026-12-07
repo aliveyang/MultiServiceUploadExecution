@@ -341,37 +341,12 @@ func (s *Server) handleTestServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	p, _ := s.resolveEnvPath(r)
-	s.configMu.RLock()
-	orig, err := config.LoadRawEnvConfig(p)
-	s.configMu.RUnlock()
-	tmpCfg := &config.EnvConfig{Servers: []config.ServerConfig{req.Server}}
-	if err == nil && orig != nil {
-		config.MergePreservingSecrets(orig, tmpCfg)
-	} else {
-		config.MergePreservingSecrets(nil, tmpCfg)
-		if tmpCfg.Servers[0].Password == config.SecretMask {
-			tmpCfg.Servers[0].Password = ""
-		}
-		if tmpCfg.Servers[0].Passphrase == config.SecretMask {
-			tmpCfg.Servers[0].Passphrase = ""
-		}
-	}
-
-	expanded := config.ExpandEnvVariables(tmpCfg)
-	srv := expanded.Servers[0]
-	if strings.TrimSpace(srv.Host) == "" || strings.TrimSpace(srv.Username) == "" {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "请先填写服务器地址和登录用户名"})
+	srv, err := s.resolveServerConfigForRequest(r, req.Server)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	if srv.Password == "" && strings.TrimSpace(srv.PrivateKeyPath) == "" {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "请先填写登录密码或选择私钥文件"})
-		return
-	}
-	if srv.Port <= 0 {
-		srv.Port = 22
-	}
-	if srv.ConnectTimeout <= 0 {
+	if req.Server.ConnectTimeout <= 0 {
 		srv.ConnectTimeout = 10
 	}
 

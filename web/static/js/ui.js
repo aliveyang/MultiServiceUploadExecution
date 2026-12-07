@@ -12,7 +12,10 @@ const IC = {
   play: `<svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M3.8 2.4L11 7l-7.2 4.6V2.4z" fill="currentColor"/></svg>`,
   sun: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`,
   moon: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M13.2 10.1A5.5 5.5 0 0 1 5.9 2.8a5.5 5.5 0 1 0 7.3 7.3z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>`,
-  search: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.4"/><path d="M10.4 10.4L13.5 13.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`
+  search: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.4"/><path d="M10.4 10.4L13.5 13.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`,
+  eye: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M1.5 8s2.4-4.2 6.5-4.2S14.5 8 14.5 8s-2.4 4.2-6.5 4.2S1.5 8 1.5 8z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><circle cx="8" cy="8" r="1.9" stroke="currentColor" stroke-width="1.35"/></svg>`,
+  eyeOff: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M2.2 2.2l11.6 11.6M6.5 4.1A6.8 6.8 0 0 1 8 3.8c4.1 0 6.5 4.2 6.5 4.2a11.3 11.3 0 0 1-2.2 2.7M4.1 5.3A11.4 11.4 0 0 0 1.5 8s2.4 4.2 6.5 4.2c1 0 1.9-.2 2.7-.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  refresh: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M13.5 7.5A5.5 5.5 0 1 0 12 11.8M13.5 3.5v4h-4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`
 };
 
 function esc(s) {
@@ -82,7 +85,9 @@ function openDrawer(title, subtitle, bodyHTML, footerHTML) {
 
 function closeDrawer() {
   document.getElementById('drawerBackdrop').hidden = true;
-  document.getElementById('drawer').hidden = true;
+  const dr = document.getElementById('drawer');
+  dr.hidden = true;
+  dr.classList.remove('drawer-wide');
 }
 
 function openModal(title, bodyHTML, footerHTML) {

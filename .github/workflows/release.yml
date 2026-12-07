@@ -9,7 +9,7 @@ on:
       tag_name:
         description: '发布版本号 Tag（例如 v2.0.0）'
         required: true
-        default: 'v2.0.2'
+        default: 'v2.1.0'
 
 permissions:
   contents: write

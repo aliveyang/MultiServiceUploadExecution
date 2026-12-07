@@ -70,10 +70,12 @@ type Server struct {
 	currentNodeIdx map[string]int
 	currentLogs    map[string][]deployer.StepLogPayload
 
-	history     *historyStore
-	settingsMu  sync.RWMutex
-	templatesMu sync.Mutex
-	settings    config.Settings
+	history          *historyStore
+	settingsMu       sync.RWMutex
+	templatesMu      sync.Mutex
+	settings         config.Settings
+	fetchServerEnvFn func(context.Context, config.ServerConfig) (*deployer.RemoteEnvSnapshot, error)
+	applyServerEnvFn func(context.Context, config.ServerConfig, deployer.RemoteEnvApplyRequest) (*deployer.RemoteEnvSnapshot, error)
 }
 
 // NewServer 创建 Web 控制台服务，并自动确保环境目录与默认环境就绪
@@ -207,8 +209,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/env/export", s.handleExportEnv)
 	mux.HandleFunc("POST /api/env/import", s.handleImportEnv)
 
-	// 服务器测通
+	// 服务器测通与用户级环境变量管理
 	mux.HandleFunc("POST /api/servers/test", s.handleTestServer)
+	mux.HandleFunc("POST /api/servers/env/list", s.handleServerEnvList)
+	mux.HandleFunc("POST /api/servers/env/apply", s.handleServerEnvApply)
 
 	// 发布任务模板管理
 	mux.HandleFunc("GET /api/templates", s.handleListTemplates)

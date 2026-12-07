@@ -598,3 +598,146 @@ func TestSecurityWriteLockLogTailAndHistoryPrune(t *testing.T) {
 		t.Fatal("expected oldest history logs.json to be pruned")
 	}
 }
+
+func TestServerEnvEndpointsSecurityAndFlow(t *testing.T) {
+	srv, h := newTestServer(t)
+
+	// 1. 跨站 Origin 必须被 CSRF 中间件拦截
+	for _, path := range []string{"/api/servers/env/list", "/api/servers/env/apply"} {
+		rr := doJSONReq(t, h, http.MethodPost, path, map[string]any{}, "https://evil.example.com")
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("expected cross-origin %s to return 403, got %d", path, rr.Code)
+		}
+	}
+
+	// 2. 写入带占位符密码的服务器配置
+	t.Setenv("TEST_SRV_ENV_PASS", "real-ssh-pass")
+	cfg := config.DefaultEnvConfig("default", "测试环境", config.EnvLevelTest)
+	cfg.Servers = []config.ServerConfig{
+		{
+			ID:       "srv-env-1",
+			Name:     "测试节点",
+			Host:     "10.0.0.18",
+			Port:     22,
+			Username: "deploy",
+			AuthType: "password",
+			Password: "${TEST_SRV_ENV_PASS}",
+		},
+	}
+	if rr := doJSONReq(t, h, http.MethodPut, "/api/env", cfg, "http://127.0.0.1:8080"); rr.Code != http.StatusOK {
+		t.Fatalf("PUT /api/env failed: %d %s", rr.Code, rr.Body.String())
+	}
+
+	var fetchedSrv config.ServerConfig
+	srv.fetchServerEnvFn = func(ctx context.Context, s config.ServerConfig) (*deployer.RemoteEnvSnapshot, error) {
+		fetchedSrv = s
+		return &deployer.RemoteEnvSnapshot{
+			Home:         "/home/deploy",
+			User:         "deploy",
+			Shell:        "/bin/bash",
+			ManagedFile:  "/home/deploy/.easydeploy_env",
+			MountedFiles: []string{"/home/deploy/.profile"},
+			Items: []deployer.RemoteEnvItem{
+				{Key: "APP_SECRET", Value: "top-secret-val", Source: deployer.EnvSourceManagedAdd, Sensitive: true},
+				{Key: "PATH", Value: "/usr/bin", Source: deployer.EnvSourceInherited, HasInherited: true, InheritedValue: "/usr/bin", Protected: true},
+			},
+		}, nil
+	}
+
+	var appliedReq deployer.RemoteEnvApplyRequest
+	srv.applyServerEnvFn = func(ctx context.Context, s config.ServerConfig, req deployer.RemoteEnvApplyRequest) (*deployer.RemoteEnvSnapshot, error) {
+		appliedReq = req
+		return &deployer.RemoteEnvSnapshot{
+			Home:         "/home/deploy",
+			User:         "deploy",
+			Shell:        "/bin/bash",
+			ManagedFile:  "/home/deploy/.easydeploy_env",
+			MountedFiles: []string{"/home/deploy/.profile"},
+			Items: []deployer.RemoteEnvItem{
+				{Key: "NEW_TOKEN", Value: req.Set["NEW_TOKEN"], Source: deployer.EnvSourceManagedAdd, Sensitive: true},
+			},
+		}, nil
+	}
+
+	// 3. 使用掩码 ****** 提交列表查询，应自动还原并展开 ${TEST_SRV_ENV_PASS}
+	maskedSrv := config.ServerConfig{
+		ID:       "srv-env-1",
+		Name:     "测试节点",
+		Host:     "10.0.0.18",
+		Port:     22,
+		Username: "deploy",
+		AuthType: "password",
+		Password: config.SecretMask,
+	}
+	rr := doJSONReq(t, h, http.MethodPost, "/api/servers/env/list", map[string]any{"server": maskedSrv}, "http://127.0.0.1:8080")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("POST /api/servers/env/list failed: %d %s", rr.Code, rr.Body.String())
+	}
+	if fetchedSrv.Password != "real-ssh-pass" {
+		t.Fatalf("expected expanded password passed to fetcher, got %q", fetchedSrv.Password)
+	}
+
+	// 4. 部署执行中：list 必须放行且返回 deploying=true，apply 必须返回 409
+	srv.isDeploying.Store(true)
+	rr = doJSONReq(t, h, http.MethodPost, "/api/servers/env/list", map[string]any{"server": maskedSrv}, "http://127.0.0.1:8080")
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"deploying":true`) {
+		t.Fatalf("expected list during deploy to succeed with deploying=true, got %d %s", rr.Code, rr.Body.String())
+	}
+	rr = doJSONReq(t, h, http.MethodPost, "/api/servers/env/apply", map[string]any{
+		"server": maskedSrv,
+		"set":    map[string]string{"FOO": "bar"},
+	}, "http://127.0.0.1:8080")
+	srv.isDeploying.Store(false)
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("expected apply during deploy to return 409, got %d", rr.Code)
+	}
+
+	// 5. 非法键名、含换行值、受保护键 unset 必须返回 400
+	badPayloads := []map[string]any{
+		{"server": maskedSrv, "set": map[string]string{"1BAD": "x"}},
+		{"server": maskedSrv, "set": map[string]string{"GOOD": "line1\nline2"}},
+		{"server": maskedSrv, "unset": []string{"PATH"}},
+		{"server": maskedSrv, "unset": []string{"HOME"}},
+	}
+	for _, p := range badPayloads {
+		rr = doJSONReq(t, h, http.MethodPost, "/api/servers/env/apply", p, "http://127.0.0.1:8080")
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("expected invalid apply payload %+v to return 400, got %d: %s", p, rr.Code, rr.Body.String())
+		}
+	}
+
+	// 6. 合法 apply 必须成功且日志绝不打印变量明文值
+	var logBuf bytes.Buffer
+	prevLog := logger.GetOnLog()
+	logger.SetOnLog(func(line string) { logBuf.WriteString(line + "\n") })
+	defer logger.SetOnLog(prevLog)
+
+	secretVal := "super-sensitive-token-value-9988"
+	rr = doJSONReq(t, h, http.MethodPost, "/api/servers/env/apply", map[string]any{
+		"server": maskedSrv,
+		"set":    map[string]string{"NEW_TOKEN": secretVal},
+	}, "http://127.0.0.1:8080")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected valid apply to return 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if appliedReq.Set["NEW_TOKEN"] != secretVal {
+		t.Fatalf("expected applied value %q, got %q", secretVal, appliedReq.Set["NEW_TOKEN"])
+	}
+	if strings.Contains(logBuf.String(), secretVal) {
+		t.Fatalf("logger leaked environment variable value: %s", logBuf.String())
+	}
+
+	// 7. 磁盘无匹配服务器时传入掩码 ****** 不得放行字面量 ******
+	unknownMaskedSrv := config.ServerConfig{
+		ID:       "srv-nonexistent",
+		Host:     "10.0.0.99",
+		Port:     22,
+		Username: "deploy",
+		AuthType: "password",
+		Password: config.SecretMask,
+	}
+	rr = doJSONReq(t, h, http.MethodPost, "/api/servers/env/list", map[string]any{"server": unknownMaskedSrv}, "http://127.0.0.1:8080")
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected unmatched masked server to return 400, got %d: %s", rr.Code, rr.Body.String())
+	}
+}
