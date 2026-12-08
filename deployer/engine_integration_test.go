@@ -633,9 +633,9 @@ func TestHealthCheckFallbacksWhenTunnelProhibited(t *testing.T) {
 		t.Fatal("expected prohibited error to be recognized as tunnel fallback reason")
 	}
 
-	allLn, lErr := net.Listen("tcp", "0.0.0.0:0")
+	allLn, lErr := net.Listen("tcp", "127.0.0.1:0")
 	if lErr != nil {
-		t.Skipf("listen 0.0.0.0 failed: %v", lErr)
+		t.Fatalf("listen 127.0.0.1:0 failed: %v", lErr)
 	}
 	defer allLn.Close()
 	go func() {
@@ -650,27 +650,19 @@ func TestHealthCheckFallbacksWhenTunnelProhibited(t *testing.T) {
 	_, pStr, _ := net.SplitHostPort(allLn.Addr().String())
 	allPort, _ := strconv.Atoi(pStr)
 
-	var reachableHost string
-	if addrs, aErr := net.InterfaceAddrs(); aErr == nil {
-		for _, a := range addrs {
-			ipNet, ok := a.(*net.IPNet)
-			if !ok || ipNet.IP.IsLoopback() || ipNet.IP.To4() == nil {
-				continue
-			}
-			cand := ipNet.IP.String()
-			if probeConn, dErr := net.DialTimeout("tcp", net.JoinHostPort(cand, pStr), 300*time.Millisecond); dErr == nil {
-				_ = probeConn.Close()
-				reachableHost = cand
-				break
-			}
+	const fallbackHost = "198.51.100.10"
+	origDial := directHealthDialContext
+	directHealthDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		h, p, splitErr := net.SplitHostPort(addr)
+		if splitErr != nil || h != fallbackHost {
+			return nil, fmt.Errorf("unexpected direct dial target %q (want host %q)", addr, fallbackHost)
 		}
+		return origDial(ctx, network, net.JoinHostPort("127.0.0.1", p))
 	}
-	if reachableHost == "" {
-		t.Skip("no directly reachable non-loopback IPv4 address available")
-	}
+	defer func() { directHealthDialContext = origDial }()
 
 	checkSrv := srvCfg
-	checkSrv.Host = reachableHost
+	checkSrv.Host = fallbackHost
 	var logs []string
 	err = RunHealthCheck(context.Background(), client, checkSrv, config.StepConfig{
 		CheckMode:   "tcp",
@@ -686,33 +678,24 @@ func TestHealthCheckFallbacksWhenTunnelProhibited(t *testing.T) {
 	}
 
 	// 2. 验证 HTTP 直连兜底（tunnel prohibited -> 直连 server.Host HTTP 接口）
-	httpLn, hErr := net.Listen("tcp", "0.0.0.0:0")
-	if hErr == nil {
-		httpSrv := &httptest.Server{
-			Listener: httpLn,
-			Config: &http.Server{
-				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					w.WriteHeader(http.StatusOK)
-					_, _ = w.Write([]byte("OK"))
-				}),
-			},
-		}
-		httpSrv.Start()
-		defer httpSrv.Close()
-		_, hpStr, _ := net.SplitHostPort(httpLn.Addr().String())
-		var httpLogs []string
-		err = RunHealthCheck(context.Background(), client, checkSrv, config.StepConfig{
-			CheckMode:   "http",
-			CheckURL:    fmt.Sprintf("http://127.0.0.1:%s/health", hpStr),
-			TimeoutSec:  5,
-			IntervalSec: 1,
-		}, func(l string) { httpLogs = append(httpLogs, l) })
-		if err != nil {
-			t.Fatalf("expected HTTP direct fallback to succeed when tunnel prohibited, got %v (logs=%v)", err, httpLogs)
-		}
-		if !strings.Contains(strings.Join(httpLogs, "\n"), "直连兜底") {
-			t.Fatalf("expected HTTP logs to record direct fallback channel, got %v", httpLogs)
-		}
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("OK"))
+	}))
+	defer httpSrv.Close()
+	_, hpStr, _ := net.SplitHostPort(httpSrv.Listener.Addr().String())
+	var httpLogs []string
+	err = RunHealthCheck(context.Background(), client, checkSrv, config.StepConfig{
+		CheckMode:   "http",
+		CheckURL:    fmt.Sprintf("http://127.0.0.1:%s/health", hpStr),
+		TimeoutSec:  5,
+		IntervalSec: 1,
+	}, func(l string) { httpLogs = append(httpLogs, l) })
+	if err != nil {
+		t.Fatalf("expected HTTP direct fallback to succeed when tunnel prohibited, got %v (logs=%v)", err, httpLogs)
+	}
+	if !strings.Contains(strings.Join(httpLogs, "\n"), "直连兜底") {
+		t.Fatalf("expected HTTP logs to record direct fallback channel, got %v", httpLogs)
 	}
 
 	// 3. 验证当隧道被禁且直连也不可达时，走远端命令兜底并在失败时暴露兜底错误

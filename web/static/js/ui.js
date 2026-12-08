@@ -15,7 +15,10 @@ const IC = {
   search: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.4"/><path d="M10.4 10.4L13.5 13.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`,
   eye: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M1.5 8s2.4-4.2 6.5-4.2S14.5 8 14.5 8s-2.4 4.2-6.5 4.2S1.5 8 1.5 8z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><circle cx="8" cy="8" r="1.9" stroke="currentColor" stroke-width="1.35"/></svg>`,
   eyeOff: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M2.2 2.2l11.6 11.6M6.5 4.1A6.8 6.8 0 0 1 8 3.8c4.1 0 6.5 4.2 6.5 4.2a11.3 11.3 0 0 1-2.2 2.7M4.1 5.3A11.4 11.4 0 0 0 1.5 8s2.4 4.2 6.5 4.2c1 0 1.9-.2 2.7-.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
-  refresh: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M13.5 7.5A5.5 5.5 0 1 0 12 11.8M13.5 3.5v4h-4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+  refresh: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M13.5 7.5A5.5 5.5 0 1 0 12 11.8M13.5 3.5v4h-4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  copy: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><rect x="5.5" y="5.5" width="8" height="8" rx="1.4" stroke="currentColor" stroke-width="1.35"/><path d="M3.5 10.5H3a1.5 1.5 0 0 1-1.5-1.5V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3v.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>`,
+  sync: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M2.5 5.5h9.5l-2.5-2.5M13.5 10.5H4l2.5 2.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  format: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M2.5 4h11M2.5 8h7.5M2.5 12h9.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`
 };
 
 function esc(s) {

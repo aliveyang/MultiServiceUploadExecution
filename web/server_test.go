@@ -5,12 +5,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -739,6 +741,160 @@ func TestServerEnvEndpointsSecurityAndFlow(t *testing.T) {
 	rr = doJSONReq(t, h, http.MethodPost, "/api/servers/env/list", map[string]any{"server": unknownMaskedSrv}, "http://127.0.0.1:8080")
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("expected unmatched masked server to return 400, got %d: %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestServerEnvSyncEndpoint(t *testing.T) {
+	srv, h := newTestServer(t)
+
+	// 1. 跨站 Origin 必须被 CSRF 中间件拦截
+	rr := doJSONReq(t, h, http.MethodPost, "/api/servers/env/sync", map[string]any{}, "https://evil.example.com")
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("expected cross-origin /api/servers/env/sync to return 403, got %d", rr.Code)
+	}
+
+	// 2. 写入两台有效服务器与一台缺少凭据的服务器
+	t.Setenv("TEST_SYNC_PASS_1", "sync-pass-1")
+	t.Setenv("TEST_SYNC_PASS_2", "sync-pass-2")
+	cfg := config.DefaultEnvConfig("default", "测试环境", config.EnvLevelTest)
+	cfg.Servers = []config.ServerConfig{
+		{
+			ID: "srv-1", Name: "节点-1", Host: "10.0.1.1", Port: 22, Username: "deploy",
+			AuthType: "password", Password: "${TEST_SYNC_PASS_1}",
+		},
+		{
+			ID: "srv-2", Name: "节点-2", Host: "10.0.1.2", Port: 22, Username: "deploy",
+			AuthType: "password", Password: "${TEST_SYNC_PASS_2}",
+		},
+		{
+			ID: "srv-noauth", Name: "未配凭据节点", Host: "10.0.1.3", Port: 22, Username: "deploy",
+			AuthType: "password",
+		},
+	}
+	if rr := doJSONReq(t, h, http.MethodPut, "/api/env", cfg, "http://127.0.0.1:8080"); rr.Code != http.StatusOK {
+		t.Fatalf("PUT /api/env failed: %d %s", rr.Code, rr.Body.String())
+	}
+
+	var mu sync.Mutex
+	calls := make(map[string]struct {
+		pass string
+		req  deployer.RemoteEnvApplyRequest
+	})
+	srv.applyServerEnvFn = func(ctx context.Context, s config.ServerConfig, req deployer.RemoteEnvApplyRequest) (*deployer.RemoteEnvSnapshot, error) {
+		mu.Lock()
+		calls[s.ID] = struct {
+			pass string
+			req  deployer.RemoteEnvApplyRequest
+		}{pass: s.Password, req: req}
+		mu.Unlock()
+		if s.ID == "srv-2" && !req.Replace {
+			return nil, fmt.Errorf("simulated ssh timeout")
+		}
+		items := make([]deployer.RemoteEnvItem, 0, len(req.Set)+len(req.Unset))
+		for k, v := range req.Set {
+			items = append(items, deployer.RemoteEnvItem{Key: k, Value: v, Source: deployer.EnvSourceManagedAdd})
+		}
+		for _, k := range req.Unset {
+			items = append(items, deployer.RemoteEnvItem{Key: k, Source: deployer.EnvSourceManagedUnset})
+		}
+		return &deployer.RemoteEnvSnapshot{Items: items}, nil
+	}
+
+	// 3. 部署执行中必须返回 409
+	srv.isDeploying.Store(true)
+	rr = doJSONReq(t, h, http.MethodPost, "/api/servers/env/sync", map[string]any{
+		"serverIds": []string{"srv-1"},
+		"mode":      "merge",
+		"set":       map[string]string{"FOO": "bar"},
+	}, "http://127.0.0.1:8080")
+	srv.isDeploying.Store(false)
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("expected sync during deploy to return 409, got %d", rr.Code)
+	}
+
+	// 4. 参数校验（非法 mode、空目标列表、merge 模式空变更）
+	for _, bad := range []map[string]any{
+		{"serverIds": []string{"srv-1"}, "mode": "invalid", "set": map[string]string{"A": "1"}},
+		{"serverIds": []string{}, "mode": "merge", "set": map[string]string{"A": "1"}},
+		{"serverIds": []string{"srv-1"}, "mode": "merge"},
+	} {
+		rr = doJSONReq(t, h, http.MethodPost, "/api/servers/env/sync", bad, "http://127.0.0.1:8080")
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("expected invalid sync payload %+v to return 400, got %d: %s", bad, rr.Code, rr.Body.String())
+		}
+	}
+
+	// 5. merge 模式并发同步：覆盖正常成功、SSH失败、无凭据与未知 ID
+	var logBuf bytes.Buffer
+	prevLog := logger.GetOnLog()
+	logger.SetOnLog(func(line string) { logBuf.WriteString(line + "\n") })
+	defer logger.SetOnLog(prevLog)
+
+	secretVal := "sync-secret-9981"
+	rr = doJSONReq(t, h, http.MethodPost, "/api/servers/env/sync", map[string]any{
+		"serverIds": []string{"srv-1", "srv-2", "srv-noauth", "srv-missing", "srv-1"},
+		"mode":      "merge",
+		"set":       map[string]string{"API_TOKEN": secretVal, "APP_ENV": "staging"},
+		"unset":     []string{"OLD_PROXY"},
+	}, "http://127.0.0.1:8080")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected merge sync to return 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	var resp struct {
+		Mode      string `json:"mode"`
+		Total     int    `json:"total"`
+		Succeeded int    `json:"succeeded"`
+		Failed    int    `json:"failed"`
+		Results   []struct {
+			ServerID     string `json:"serverId"`
+			OK           bool   `json:"ok"`
+			Error        string `json:"error"`
+			ManagedCount int    `json:"managedCount"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode sync response failed: %v", err)
+	}
+	if resp.Mode != "merge" || resp.Total != 4 || resp.Succeeded != 1 || resp.Failed != 3 || len(resp.Results) != 4 {
+		t.Fatalf("unexpected merge sync summary: %+v", resp)
+	}
+	if !resp.Results[0].OK || resp.Results[0].ServerID != "srv-1" || resp.Results[0].ManagedCount != 3 {
+		t.Fatalf("unexpected srv-1 result: %+v", resp.Results[0])
+	}
+	if resp.Results[1].OK || !strings.Contains(resp.Results[1].Error, "simulated ssh timeout") {
+		t.Fatalf("unexpected srv-2 result: %+v", resp.Results[1])
+	}
+	if resp.Results[2].OK || resp.Results[3].OK {
+		t.Fatalf("expected srv-noauth and srv-missing to fail: %+v", resp.Results)
+	}
+	if calls["srv-1"].pass != "sync-pass-1" || calls["srv-1"].req.Replace {
+		t.Fatalf("unexpected srv-1 call args: %+v", calls["srv-1"])
+	}
+	if strings.Contains(logBuf.String(), secretVal) {
+		t.Fatalf("logger leaked synced secret value: %s", logBuf.String())
+	}
+
+	// 6. replace 模式允许空配置清空远端托管环境变量，且 Replace=true
+	calls = make(map[string]struct {
+		pass string
+		req  deployer.RemoteEnvApplyRequest
+	})
+	rr = doJSONReq(t, h, http.MethodPost, "/api/servers/env/sync", map[string]any{
+		"serverIds": []string{"srv-1", "srv-2"},
+		"mode":      "replace",
+	}, "http://127.0.0.1:8080")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected empty replace sync to return 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode replace response failed: %v", err)
+	}
+	if resp.Mode != "replace" || resp.Succeeded != 2 || resp.Failed != 0 {
+		t.Fatalf("unexpected replace sync summary: %+v", resp)
+	}
+	if !calls["srv-1"].req.Replace || !calls["srv-2"].req.Replace {
+		t.Fatalf("expected Replace=true for replace mode, got %+v", calls)
 	}
 }
 

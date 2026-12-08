@@ -45,6 +45,7 @@ const API = {
   testAllServers: env => API.req('POST', '/api/servers/test-all' + (env ? '?env=' + encodeURIComponent(env) : ''), {}),
   listServerEnv: (server, env) => API.req('POST', '/api/servers/env/list' + (env ? '?env=' + encodeURIComponent(env) : ''), { server }),
   applyServerEnv: (payload, env) => API.req('POST', '/api/servers/env/apply' + (env ? '?env=' + encodeURIComponent(env) : ''), payload),
+  syncServerEnv: (payload, env) => API.req('POST', '/api/servers/env/sync' + (env ? '?env=' + encodeURIComponent(env) : ''), payload),
 
   templates: () => API.req('GET', '/api/templates'),
   saveTemplates: templates => API.req('PUT', '/api/templates', { templates }),

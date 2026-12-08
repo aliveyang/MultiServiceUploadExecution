@@ -171,7 +171,15 @@ function renderServersView(root) {
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ENV_RESERVED_KEYS = new Set(['__EASYDEPLOY_SKIP_MANAGED_ENV', '__f']);
+const ENV_PROTECTED_KEYS = new Set([
+  'HOME', 'USER', 'LOGNAME', 'SHELL', 'PATH', 'PWD', 'OLDPWD',
+  'UID', 'EUID', 'TERM', 'SHLVL', 'IFS', '_', 'MAIL', 'XDG_RUNTIME_DIR'
+]);
 const ENV_SENSITIVE_MARKERS = ['PASS', 'SECRET', 'TOKEN', 'AUTH', 'CREDENTIAL', 'PRIVATE', 'CERT', 'SIGNING', 'APIKEY', '_KEY', 'KEY_'];
+
+function isProtectedEnvKey(key) {
+  return ENV_PROTECTED_KEYS.has(key) || String(key || '').startsWith('SSH_');
+}
 
 function isSensitiveEnvName(key) {
   const upper = String(key || '').trim().toUpperCase();
@@ -184,6 +192,281 @@ function validateClientEnvKey(key) {
   if (!ENV_KEY_RE.test(key)) return '仅支持字母、数字与下划线，且不能以数字开头';
   if (ENV_RESERVED_KEYS.has(key)) return '内部保留变量名，禁止使用';
   return '';
+}
+
+function quoteEnvValueIfNeeded(val) {
+  const s = String(val == null ? '' : val);
+  if (s === '') return '';
+  if (/^\s|\s$/.test(s) || s.startsWith("'") || s.startsWith('"')) {
+    return "'" + s.replace(/'/g, `'\\''`) + "'";
+  }
+  return s;
+}
+
+function parseEnvValueToken(rawRight) {
+  const str = String(rawRight == null ? '' : rawRight);
+  const trimmedRight = str.trimEnd();
+  if (trimmedRight.startsWith("'")) {
+    if (trimmedRight.length < 2 || !trimmedRight.endsWith("'")) {
+      return { ok: false, error: '单引号未闭合' };
+    }
+    const inner = trimmedRight.slice(1, -1);
+    let out = '';
+    for (let i = 0; i < inner.length;) {
+      if (inner[i] === "'") {
+        if (inner.startsWith("'\\''", i)) {
+          out += "'";
+          i += 4;
+          continue;
+        }
+        return { ok: false, error: "单引号字面量格式错误（内部单引号请使用 '\\'' 转义）" };
+      }
+      out += inner[i];
+      i++;
+    }
+    if (/[\r\n\0]/.test(out)) {
+      return { ok: false, error: '变量值暂不支持包含换行符或空字符' };
+    }
+    return { ok: true, value: out };
+  }
+  if (trimmedRight.startsWith('"')) {
+    if (trimmedRight.length < 2 || !trimmedRight.endsWith('"')) {
+      return { ok: false, error: '双引号未闭合' };
+    }
+    const inner = trimmedRight.slice(1, -1);
+    let out = '';
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i];
+      if (ch === '\\') {
+        if (i + 1 >= inner.length) {
+          return { ok: false, error: '双引号未闭合' };
+        }
+        const next = inner[i + 1];
+        if (next === '"' || next === '\\') {
+          out += next;
+          i++;
+          continue;
+        }
+        out += '\\' + next;
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        return { ok: false, error: '双引号字面量格式错误（内部双引号请使用 \\" 转义）' };
+      }
+      out += ch;
+    }
+    if (/[\r\n\0]/.test(out)) {
+      return { ok: false, error: '变量值暂不支持包含换行符或空字符' };
+    }
+    return { ok: true, value: out };
+  }
+  if (/[\r\n\0]/.test(str)) {
+    return { ok: false, error: '变量值暂不支持包含换行符或空字符' };
+  }
+  return { ok: true, value: str };
+}
+
+function parseManagedEnvText(text) {
+  const normalized = String(text == null ? '' : text).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const rawLines = normalized.split('\n');
+  const exportsMap = Object.create(null);
+  const unsets = new Set();
+  const firstSeen = Object.create(null);
+  const lines = [];
+  const errors = [];
+  const errorLineSet = new Set();
+
+  const pushErr = (lineNo, raw, msg) => {
+    errorLineSet.add(lineNo);
+    errors.push({ lineNo, message: msg });
+    lines.push({ lineNo, type: 'error', raw });
+  };
+
+  rawLines.forEach((raw, idx) => {
+    const lineNo = idx + 1;
+    const trimmed = raw.trim();
+    if (trimmed === '') {
+      lines.push({ lineNo, type: 'blank', raw });
+      return;
+    }
+    if (trimmed.startsWith('#')) {
+      lines.push({ lineNo, type: 'comment', raw });
+      return;
+    }
+
+    const unsetMatch = raw.match(/^(\s*)(unset)(?:([ \t]+)(.*?))?(\s*)$/);
+    if (unsetMatch && (trimmed === 'unset' || /^[ \t]/.test(trimmed.slice(5)))) {
+      const key = (unsetMatch[4] || '').trim();
+      if (!key) {
+        pushErr(lineNo, raw, 'unset 后缺少变量名');
+        return;
+      }
+      const keyErr = validateClientEnvKey(key);
+      if (keyErr) {
+        pushErr(lineNo, raw, `变量名 ${key} 不合法：${keyErr}`);
+        return;
+      }
+      if (isProtectedEnvKey(key)) {
+        pushErr(lineNo, raw, `系统核心变量 ${key} 受保护，禁止执行 unset 屏蔽`);
+        return;
+      }
+      if (firstSeen[key]) {
+        pushErr(lineNo, raw, `变量 ${key} 与第 ${firstSeen[key]} 行重复`);
+        return;
+      }
+      firstSeen[key] = lineNo;
+      unsets.add(key);
+      const afterKw = raw.slice(unsetMatch[1].length + 5);
+      const spaceLead = (afterKw.match(/^[ \t]*/) || [''])[0];
+      const keyPos = afterKw.indexOf(key, spaceLead.length);
+      const tail = keyPos >= 0 ? afterKw.slice(keyPos + key.length) : '';
+      lines.push({
+        lineNo,
+        type: 'unset',
+        raw,
+        lead: unsetMatch[1],
+        kw: unsetMatch[2],
+        mid: spaceLead,
+        key,
+        tail
+      });
+      return;
+    }
+
+    let lead = '';
+    let kw = '';
+    let kwSpace = '';
+    let rest = raw;
+    const expMatch = raw.match(/^(\s*)(export)([ \t]+)?([\s\S]*)$/);
+    if (expMatch && (trimmed === 'export' || /^[ \t]/.test(trimmed.slice(6)))) {
+      lead = expMatch[1];
+      kw = expMatch[2];
+      kwSpace = expMatch[3] || '';
+      rest = expMatch[4] || '';
+      if (!rest.trim()) {
+        pushErr(lineNo, raw, 'export 后缺少 KEY=VALUE 赋值');
+        return;
+      }
+    } else {
+      const leadMatch = raw.match(/^(\s*)([\s\S]*)$/);
+      lead = leadMatch ? leadMatch[1] : '';
+      rest = leadMatch ? leadMatch[2] : raw;
+    }
+
+    const eqIdx = rest.indexOf('=');
+    if (eqIdx < 0) {
+      pushErr(lineNo, raw, "缺少 '='，格式应为 KEY=VALUE 或 unset KEY");
+      return;
+    }
+    const leftRaw = rest.slice(0, eqIdx);
+    const rightRaw = rest.slice(eqIdx + 1);
+    const key = leftRaw.trim();
+    if (!key) {
+      pushErr(lineNo, raw, "等号左侧缺少变量名");
+      return;
+    }
+    const keyErr = validateClientEnvKey(key);
+    if (keyErr) {
+      pushErr(lineNo, raw, `变量名 ${key} 不合法：${keyErr}`);
+      return;
+    }
+    if (firstSeen[key]) {
+      pushErr(lineNo, raw, `变量 ${key} 与第 ${firstSeen[key]} 行重复`);
+      return;
+    }
+    const parsedVal = parseEnvValueToken(rightRaw);
+    if (!parsedVal.ok) {
+      pushErr(lineNo, raw, `变量 ${key} 值解析失败：${parsedVal.error}`);
+      return;
+    }
+
+    firstSeen[key] = lineNo;
+    exportsMap[key] = parsedVal.value;
+    const keyStartInLeft = leftRaw.indexOf(key);
+    lines.push({
+      lineNo,
+      type: 'export',
+      raw,
+      lead,
+      kw,
+      kwSpace,
+      keyLead: leftRaw.slice(0, keyStartInLeft),
+      key,
+      keyTrail: leftRaw.slice(keyStartInLeft + key.length),
+      val: rightRaw
+    });
+  });
+
+  return {
+    exports: exportsMap,
+    unsets,
+    lines,
+    errors,
+    errorLineSet,
+    firstSeen
+  };
+}
+
+function formatManagedEnvText(exportsMap, unsetsSet) {
+  const out = [];
+  Object.keys(exportsMap || {}).sort().forEach(k => {
+    out.push(`${k}=${quoteEnvValueIfNeeded(exportsMap[k])}`);
+  });
+  Array.from(unsetsSet || []).sort().forEach(k => {
+    out.push(`unset ${k}`);
+  });
+  return out.join('\n');
+}
+
+function renderEnvHighlightHTML(parsed) {
+  return parsed.lines.map(line => {
+    let inner = '';
+    if (line.type === 'blank') {
+      inner = '\u200b';
+    } else if (line.type === 'comment') {
+      inner = `<span class="env-tok-comment">${esc(line.raw)}</span>`;
+    } else if (line.type === 'error') {
+      inner = `<span class="env-tok-err">${esc(line.raw) || '\u200b'}</span>`;
+    } else if (line.type === 'unset') {
+      inner = `${esc(line.lead)}<span class="env-tok-unset">${esc(line.kw)}</span>${esc(line.mid)}<span class="env-tok-key">${esc(line.key)}</span>${esc(line.tail)}`;
+    } else if (line.type === 'export') {
+      const kwHTML = line.kw ? `<span class="env-tok-kw">${esc(line.kw)}</span>${esc(line.kwSpace)}` : '';
+      inner = `${esc(line.lead)}${kwHTML}${esc(line.keyLead)}<span class="env-tok-key">${esc(line.key)}</span>${esc(line.keyTrail)}<span class="env-tok-eq">=</span><span class="env-tok-val">${esc(line.val)}</span>`;
+    }
+    return `<div class="env-hl-line${line.type === 'error' ? ' is-err' : ''}">${inner || '\u200b'}</div>`;
+  }).join('');
+}
+
+function renderEnvGutterHTML(lineCount, errorLineSet) {
+  const out = [];
+  for (let i = 1; i <= lineCount; i++) {
+    out.push(`<div class="env-gutter-num${errorLineSet.has(i) ? ' is-err' : ''}">${i}</div>`);
+  }
+  return out.join('');
+}
+
+async function copyTextToClipboard(text) {
+  const content = String(text == null ? '' : text);
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(content);
+      return true;
+    } catch (_) {}
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = content;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch (_) {
+    return false;
+  }
 }
 
 function openServerDrawer(existing) {
@@ -334,19 +617,15 @@ function openServerDrawer(existing) {
     applySeq: 0,
     loading: false,
     applying: false,
+    confirming: false,
     deploying: false,
     error: '',
     loadedSig: '',
     snapshot: null,
-    filter: 'all', // all | managed | dirty
-    query: '',
-    adding: false,
-    newKey: '',
-    newVal: '',
-    newErr: '',
-    draftSet: Object.create(null),
-    draftUnset: new Set(),
-    draftRemove: new Set(),
+    baseText: '',
+    editorText: '',
+    inheritedOpen: false,
+    inheritedQuery: '',
     revealed: new Set()
   };
 
@@ -358,48 +637,67 @@ function openServerDrawer(existing) {
 
   const hasValidConnFields = s => Boolean(s.host && s.username && (s.password || s.privateKeyPath));
 
-  const getBaseItemMap = () => {
-    const map = new Map();
+  const getManagedBaseInfo = () => {
+    const exportsMap = Object.create(null);
+    const unsets = new Set();
+    const itemMap = new Map();
     if (envState.snapshot && Array.isArray(envState.snapshot.items)) {
-      envState.snapshot.items.forEach(it => map.set(it.key, it));
+      envState.snapshot.items.forEach(it => {
+        if (it.source === 'managed_add' || it.source === 'managed_override') {
+          exportsMap[it.key] = it.value == null ? '' : String(it.value);
+          itemMap.set(it.key, it);
+        } else if (it.source === 'managed_unset') {
+          unsets.add(it.key);
+          itemMap.set(it.key, it);
+        }
+      });
     }
-    return map;
+    return { exportsMap, unsets, itemMap };
   };
 
-  const computePendingDiff = () => {
-    const baseMap = getBaseItemMap();
+  const getInheritedItems = () => {
+    if (!envState.snapshot || !Array.isArray(envState.snapshot.items)) return [];
+    return envState.snapshot.items
+      .filter(it => Boolean(it.hasInherited))
+      .slice()
+      .sort((a, b) => a.key.localeCompare(b.key));
+  };
+
+  const computePendingDiff = parsedOpt => {
+    const parsed = parsedOpt || parseManagedEnvText(envState.editorText);
+    const { itemMap } = getManagedBaseInfo();
     const setMap = Object.create(null);
     const unsetList = [];
     const removeList = [];
     const summaryLines = [];
 
-    Object.keys(envState.draftSet).forEach(k => {
-      const val = envState.draftSet[k];
-      const base = baseMap.get(k);
-      if (base && base.source !== 'managed_unset' && val === base.value) {
-        return;
-      }
-      setMap[k] = val;
+    Object.keys(parsed.exports).forEach(k => {
+      const val = parsed.exports[k];
+      const base = itemMap.get(k);
       if (!base) {
+        setMap[k] = val;
         summaryLines.push(`+ 新增 ${k}`);
       } else if (base.source === 'managed_unset') {
+        setMap[k] = val;
         summaryLines.push(`~ 启用并设置 ${k}`);
-      } else {
+      } else if (val !== (base.value == null ? '' : String(base.value))) {
+        setMap[k] = val;
         summaryLines.push(`~ 修改 ${k}`);
       }
     });
 
-    envState.draftUnset.forEach(k => {
-      const base = baseMap.get(k);
-      if (base && base.source !== 'managed_unset' && !base.protected) {
+    parsed.unsets.forEach(k => {
+      const base = itemMap.get(k);
+      if (!base || base.source !== 'managed_unset') {
         unsetList.push(k);
         summaryLines.push(`- 屏蔽 ${k}`);
       }
     });
 
-    envState.draftRemove.forEach(k => {
-      const base = baseMap.get(k);
-      if (base && (base.source === 'managed_add' || base.source === 'managed_override' || base.source === 'managed_unset')) {
+    itemMap.forEach((base, k) => {
+      const stillExport = Object.prototype.hasOwnProperty.call(parsed.exports, k);
+      const stillUnset = parsed.unsets.has(k);
+      if (!stillExport && !stillUnset) {
         removeList.push(k);
         if (base.source === 'managed_override') {
           summaryLines.push(`↺ 恢复继承 ${k}`);
@@ -412,19 +710,19 @@ function openServerDrawer(existing) {
     });
 
     const total = Object.keys(setMap).length + unsetList.length + removeList.length;
-    return { setMap, unsetList, removeList, total, summaryLines };
+    const isClearingAll = itemMap.size > 0 && Object.keys(parsed.exports).length === 0 && parsed.unsets.size === 0;
+    return { parsed, setMap, unsetList, removeList, total, summaryLines, isClearingAll };
   };
 
-  const resetDrafts = () => {
-    envState.draftSet = Object.create(null);
-    envState.draftUnset.clear();
-    envState.draftRemove.clear();
-  };
-
-  const updateTabBadge = () => {
-    const diff = computePendingDiff();
-    if (diff.total > 0) {
+  const updateTabBadge = diffOpt => {
+    const diff = diffOpt || computePendingDiff();
+    if (diff.parsed.errors.length > 0) {
+      tabEnvBadge.textContent = `!${diff.parsed.errors.length}`;
+      tabEnvBadge.className = 'badge badge-danger num';
+      tabEnvBadge.hidden = false;
+    } else if (diff.total > 0) {
       tabEnvBadge.textContent = String(diff.total);
+      tabEnvBadge.className = 'badge badge-warn num';
       tabEnvBadge.hidden = false;
     } else {
       tabEnvBadge.hidden = true;
@@ -432,143 +730,243 @@ function openServerDrawer(existing) {
     return diff;
   };
 
-  const updateApplyBarOnly = () => {
-    const diff = updateTabBadge();
+  const renderInheritedRowsHTML = parsed => {
+    const inheritedItems = getInheritedItems();
+    const q = envState.inheritedQuery.trim().toLowerCase();
+    const filtered = inheritedItems.filter(it => {
+      if (!q) return true;
+      if (it.key.toLowerCase().includes(q)) return true;
+      return !it.sensitive && String(it.inheritedValue || '').toLowerCase().includes(q);
+    });
+    if (!filtered.length) {
+      return `<div style="padding:18px;text-align:center" class="field-hint">${inheritedItems.length ? '没有匹配的原环境自带变量' : '远端无外部继承环境变量'}</div>`;
+    }
+    return filtered.map(it => {
+      const k = it.key;
+      const isOverridden = Object.prototype.hasOwnProperty.call(parsed.exports, k);
+      const isUnset = parsed.unsets.has(k);
+      const isMasked = Boolean(it.sensitive) && !envState.revealed.has(k);
+      const rawInherited = it.inheritedValue == null ? '' : String(it.inheritedValue);
+      const displayVal = isMasked ? '••••••••' : (rawInherited === '' ? '(空字符串)' : rawInherited);
+
+      let statusBadge = '';
+      if (isOverridden) {
+        statusBadge = `<span class="badge badge-warn">已被托管覆盖</span>`;
+      } else if (isUnset) {
+        statusBadge = `<span class="badge badge-danger">已被托管屏蔽</span>`;
+      }
+
+      return `
+        <div class="env-inherited-row${isUnset ? ' is-unset' : ''}" data-inh-row="${esc(k)}">
+          <div class="env-inherited-main">
+            <div class="env-row-key">
+              <span class="mono">${esc(k)}</span>
+              ${statusBadge}
+              ${it.sensitive ? `<span class="badge">敏感</span>` : ''}
+              ${it.protected ? `<span class="badge">核心变量</span>` : ''}
+            </div>
+            <div class="env-inherited-val-row">
+              <code class="env-inherited-val mono${isMasked ? ' is-masked' : ''}" title="${isMasked ? '敏感变量已掩码' : esc(rawInherited)}">${esc(displayVal)}</code>
+              ${it.sensitive ? `<button type="button" class="env-inh-eye-btn" data-inh-eye="${esc(k)}" title="${isMasked ? '显示明文' : '隐藏掩码'}">${isMasked ? IC.eye : IC.eyeOff}</button>` : ''}
+            </div>
+          </div>
+          <div class="env-inherited-acts">
+            <button type="button" class="btn btn-sm btn-ghost" data-inh-act="copy" data-inh-key="${esc(k)}" title="复制 KEY=原值">复制</button>
+            <button type="button" class="btn btn-sm" data-inh-act="override" data-inh-key="${esc(k)}" title="写入或定位到上方托管编辑器">${isOverridden ? '定位覆盖项' : '覆盖到托管区'}</button>
+            ${it.protected
+              ? `<button type="button" class="btn btn-sm btn-ghost" disabled title="系统核心变量受保护，禁止屏蔽">受保护</button>`
+              : `<button type="button" class="btn btn-sm btn-ghost" data-inh-act="toggle-unset" data-inh-key="${esc(k)}">${isUnset ? '取消屏蔽' : '屏蔽 (unset)'}</button>`}
+          </div>
+        </div>`;
+    }).join('');
+  };
+
+  const renderInheritedCountBadges = parsed => {
+    const inheritedItems = getInheritedItems();
+    let overriddenCnt = 0;
+    let unsetCnt = 0;
+    inheritedItems.forEach(it => {
+      if (Object.prototype.hasOwnProperty.call(parsed.exports, it.key)) overriddenCnt++;
+      else if (parsed.unsets.has(it.key)) unsetCnt++;
+    });
+    const parts = [];
+    if (overriddenCnt > 0) parts.push(`<span class="badge badge-warn num">已覆盖 ${overriddenCnt}</span>`);
+    if (unsetCnt > 0) parts.push(`<span class="badge badge-danger num">已屏蔽 ${unsetCnt}</span>`);
+    return { total: inheritedItems.length, badgesHTML: parts.join(' ') };
+  };
+
+  const scrollEditorToLine = (lineNo, selectStartOffset) => {
+    const ta = document.getElementById('envCodeTextarea');
+    const hl = document.getElementById('envCodeHighlight');
+    const gutter = document.getElementById('envCodeGutter');
+    if (!ta) return;
+    const lineHeight = 21;
+    const targetTop = Math.max(0, (lineNo - 1) * lineHeight - 42);
+    ta.focus();
+    ta.scrollTop = targetTop;
+    if (hl) hl.scrollTop = ta.scrollTop;
+    if (gutter) gutter.scrollTop = ta.scrollTop;
+
+    const lines = ta.value.replace(/\r\n/g, '\n').split('\n');
+    let offset = 0;
+    for (let i = 0; i < lineNo - 1 && i < lines.length; i++) {
+      offset += lines[i].length + 1;
+    }
+    const lineLen = (lines[lineNo - 1] || '').length;
+    if (typeof selectStartOffset === 'number' && selectStartOffset <= lineLen) {
+      ta.setSelectionRange(offset + selectStartOffset, offset + lineLen);
+    } else {
+      ta.setSelectionRange(offset, offset + lineLen);
+    }
+    const syncScroll = () => {
+      if (hl) {
+        hl.scrollTop = ta.scrollTop;
+        hl.scrollLeft = ta.scrollLeft;
+      }
+      if (gutter) gutter.scrollTop = ta.scrollTop;
+    };
+    syncScroll();
+    requestAnimationFrame(syncScroll);
+  };
+
+  const refreshEditorDerivedUI = () => {
+    const diff = computePendingDiff();
+    const parsed = diff.parsed;
+    updateTabBadge(diff);
+
+    const hl = document.getElementById('envCodeHighlight');
+    const gutter = document.getElementById('envCodeGutter');
+    const ta = document.getElementById('envCodeTextarea');
+    if (hl) hl.innerHTML = renderEnvHighlightHTML(parsed);
+    if (gutter) gutter.innerHTML = renderEnvGutterHTML(parsed.lines.length, parsed.errorLineSet);
+    if (ta && hl && gutter) {
+      hl.scrollTop = ta.scrollTop;
+      hl.scrollLeft = ta.scrollLeft;
+      gutter.scrollTop = ta.scrollTop;
+    }
+
+    const statsEl = document.getElementById('envManagedStats');
+    if (statsEl) {
+      const expCount = Object.keys(parsed.exports).length;
+      const unsetCount = parsed.unsets.size;
+      statsEl.textContent = `导出 ${expCount} · 屏蔽 ${unsetCount}`;
+    }
+
+    const errBox = document.getElementById('envEditorErrorBox');
+    if (errBox) {
+      if (parsed.errors.length > 0) {
+        errBox.hidden = false;
+        errBox.innerHTML = `
+          <div style="font-weight:600;margin-bottom:4px">发现 ${parsed.errors.length} 处语法问题（点击可定位）：</div>
+          <div class="env-error-list">
+            ${parsed.errors.slice(0, 6).map(er => `<button type="button" class="env-error-item" data-err-line="${er.lineNo}">第 ${er.lineNo} 行：${esc(er.message)}</button>`).join('')}
+            ${parsed.errors.length > 6 ? `<div class="field-hint">还有 ${parsed.errors.length - 6} 处错误，请修正后查看</div>` : ''}
+          </div>`;
+      } else {
+        errBox.hidden = true;
+        errBox.innerHTML = '';
+      }
+    }
+
     const countEl = document.getElementById('envPendingSummary');
     const discardBtn = document.getElementById('envDiscardBtn');
     const applyBtn = document.getElementById('envApplyBtn');
+    const syncBtn = document.getElementById('envSyncBtn');
+    const refreshBtn = document.getElementById('envRefreshBtn');
+    const formatBtn = document.getElementById('envFormatBtn');
+    if (ta) ta.readOnly = envState.applying;
+    if (refreshBtn) refreshBtn.disabled = envState.applying;
+    if (formatBtn) formatBtn.disabled = envState.applying;
     if (countEl) {
-      countEl.textContent = diff.total > 0
-        ? `待提交 ${diff.total} 项变更（新增/修改 ${Object.keys(diff.setMap).length} · 屏蔽 ${diff.unsetList.length} · 移除/恢复 ${diff.removeList.length}）`
-        : '当前无未提交修改';
+      if (parsed.errors.length > 0) {
+        countEl.textContent = `存在 ${parsed.errors.length} 处语法错误，请修正后再应用`;
+        countEl.style.color = 'var(--danger)';
+      } else {
+        countEl.style.color = '';
+        countEl.textContent = diff.total > 0
+          ? `待提交 ${diff.total} 项变更（新增/修改 ${Object.keys(diff.setMap).length} · 屏蔽 ${diff.unsetList.length} · 移除/恢复 ${diff.removeList.length}）`
+          : '当前与远端托管配置一致';
+      }
     }
-    if (discardBtn) discardBtn.disabled = diff.total === 0 || envState.applying;
+    if (discardBtn) {
+      discardBtn.disabled = envState.editorText === envState.baseText || envState.applying;
+    }
     if (applyBtn) {
-      applyBtn.disabled = diff.total === 0 || envState.applying || envState.deploying;
+      applyBtn.disabled = parsed.errors.length > 0 || diff.total === 0 || envState.applying || envState.deploying;
       applyBtn.textContent = envState.applying ? '正在写入远端…' : (diff.total > 0 ? `应用到远端 (${diff.total})` : '应用到远端');
     }
+    if (syncBtn) {
+      syncBtn.disabled = parsed.errors.length > 0 || envState.applying || envState.deploying;
+    }
+
+    const inhStatsEl = document.getElementById('envInheritedStats');
+    if (inhStatsEl) {
+      const info = renderInheritedCountBadges(parsed);
+      inhStatsEl.innerHTML = `<span class="badge num">共 ${info.total} 项</span>${info.badgesHTML ? ' ' + info.badgesHTML : ''}`;
+    }
+    const inhListEl = document.getElementById('envInheritedList');
+    if (inhListEl) {
+      inhListEl.innerHTML = renderInheritedRowsHTML(parsed);
+    }
   };
 
-  const buildRenderRows = () => {
-    const baseMap = getBaseItemMap();
-    const rows = [];
-    const seen = new Set();
+  const upsertManagedLineInEditor = (key, mode, value) => {
+    const normalized = String(envState.editorText || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const rawLines = normalized === '' ? [] : normalized.split('\n');
+    const targetLine = mode === 'unset'
+      ? `unset ${key}`
+      : `${key}=${quoteEnvValueIfNeeded(value)}`;
 
-    baseMap.forEach((base, k) => {
-      seen.add(k);
-      const isSet = Object.prototype.hasOwnProperty.call(envState.draftSet, k);
-      const isUnset = envState.draftUnset.has(k);
-      const isRemove = envState.draftRemove.has(k);
-
-      let effSource = base.source;
-      let effValue = base.value;
-      let dirty = false;
-      let dirtyLabel = '';
-
-      if (isSet) {
-        effValue = envState.draftSet[k];
-        if (base.source === 'managed_unset' || effValue !== base.value) {
-          dirty = true;
-          dirtyLabel = base.source === 'managed_unset' ? '待启用' : '待修改';
-          effSource = base.hasInherited ? 'managed_override' : 'managed_add';
-        }
-      } else if (isUnset && base.source !== 'managed_unset') {
-        effSource = 'managed_unset';
-        effValue = '';
-        dirty = true;
-        dirtyLabel = '待屏蔽';
-      } else if (isRemove) {
-        dirty = true;
-        if (base.source === 'managed_override') {
-          effSource = 'inherited';
-          effValue = base.inheritedValue || '';
-          dirtyLabel = '待恢复继承';
-        } else if (base.source === 'managed_unset') {
-          effSource = 'inherited';
-          effValue = base.inheritedValue || '';
-          dirtyLabel = '待取消屏蔽';
-        } else {
-          effSource = 'removed';
-          effValue = '';
-          dirtyLabel = '待删除';
-        }
+    let replacedIdx = -1;
+    const nextLines = [];
+    rawLines.forEach(raw => {
+      const t = raw.trim();
+      let lineKey = '';
+      if (/^unset[ \t]+/.test(t)) {
+        lineKey = t.slice(5).trim();
+      } else if (t && !t.startsWith('#')) {
+        const body = /^export[ \t]+/.test(t) ? t.slice(6).trimStart() : t;
+        const eq = body.indexOf('=');
+        if (eq > 0) lineKey = body.slice(0, eq).trim();
       }
-
-      rows.push({
-        key: k,
-        base,
-        effSource,
-        effValue,
-        dirty,
-        dirtyLabel,
-        isNewDraft: false,
-        protected: Boolean(base.protected),
-        sensitive: Boolean(base.sensitive)
-      });
+      if (lineKey === key) {
+        if (mode === 'remove_unset' && /^unset[ \t]+/.test(t)) {
+          return;
+        }
+        if (replacedIdx === -1 && mode !== 'remove_unset') {
+          replacedIdx = nextLines.length;
+          nextLines.push(targetLine);
+        }
+        return;
+      }
+      nextLines.push(raw);
     });
 
-    Object.keys(envState.draftSet).sort().forEach(k => {
-      if (seen.has(k)) return;
-      rows.push({
-        key: k,
-        base: null,
-        effSource: 'managed_add',
-        effValue: envState.draftSet[k],
-        dirty: true,
-        dirtyLabel: '待新增',
-        isNewDraft: true,
-        protected: false,
-        sensitive: isSensitiveEnvName(k)
-      });
-    });
+    let targetLineNo = replacedIdx >= 0 ? replacedIdx + 1 : 0;
+    if (mode !== 'remove_unset' && replacedIdx === -1) {
+      while (nextLines.length > 0 && nextLines[nextLines.length - 1].trim() === '') {
+        nextLines.pop();
+      }
+      nextLines.push(targetLine);
+      targetLineNo = nextLines.length;
+    }
 
-    rows.sort((a, b) => a.key.localeCompare(b.key));
-    return rows;
-  };
-
-  const sourceBadgeHTML = effSource => {
-    switch (effSource) {
-      case 'managed_add':
-        return `<span class="badge badge-primary">已托管</span>`;
-      case 'managed_override':
-        return `<span class="badge badge-warn">托管覆盖</span>`;
-      case 'managed_unset':
-        return `<span class="badge badge-danger">已屏蔽 (unset)</span>`;
-      case 'removed':
-        return `<span class="badge">将移除</span>`;
-      default:
-        return `<span class="badge">外部继承</span>`;
+    envState.editorText = nextLines.join('\n');
+    const ta = document.getElementById('envCodeTextarea');
+    if (ta) ta.value = envState.editorText;
+    refreshEditorDerivedUI();
+    if (targetLineNo > 0) {
+      const selOffset = mode === 'set' ? key.length + 1 : undefined;
+      scrollEditorToLine(targetLineNo, selOffset);
     }
-  };
-
-  const renderRowActionHTML = (key, effSource, dirty, isNewDraft, isProtected) => {
-    if (isNewDraft) {
-      return `<button type="button" class="btn btn-sm btn-ghost" data-env-act="cancel-new" data-env-key="${esc(key)}">取消新增</button>`;
-    }
-    if (dirty) {
-      return `<button type="button" class="btn btn-sm" data-env-act="revert" data-env-key="${esc(key)}">撤销修改</button>`;
-    }
-    if (effSource === 'managed_add') {
-      return `<button type="button" class="btn btn-sm btn-ghost" data-env-act="remove" data-env-key="${esc(key)}">删除</button>`;
-    }
-    if (effSource === 'managed_override') {
-      return `<button type="button" class="btn btn-sm" data-env-act="remove" data-env-key="${esc(key)}">恢复继承</button>`;
-    }
-    if (effSource === 'managed_unset') {
-      return `<button type="button" class="btn btn-sm" data-env-act="remove" data-env-key="${esc(key)}">取消屏蔽</button>`;
-    }
-    if (isProtected) {
-      return `<button type="button" class="btn btn-sm btn-ghost" disabled title="系统核心变量受保护，禁止屏蔽；可直接修改其值进行覆盖">受保护</button>`;
-    }
-    return `<button type="button" class="btn btn-sm btn-ghost" data-env-act="unset" data-env-key="${esc(key)}">屏蔽</button>`;
   };
 
   const renderEnvPanel = () => {
     if (!isDrawerAlive()) return;
-    updateTabBadge();
     const curSrv = collect();
 
     if (!hasValidConnFields(curSrv)) {
+      updateTabBadge();
       envPanel.innerHTML = `
         <div class="card" style="padding:24px;text-align:center">
           <div style="font-weight:600;margin-bottom:6px">请先补全服务器连接信息</div>
@@ -581,6 +979,7 @@ function openServerDrawer(existing) {
     }
 
     if (envState.loading) {
+      updateTabBadge();
       envPanel.innerHTML = `
         <div class="card" style="padding:28px;text-align:center">
           <div style="font-weight:600;margin-bottom:6px">正在通过 SSH 读取远端用户环境变量…</div>
@@ -590,6 +989,7 @@ function openServerDrawer(existing) {
     }
 
     if (envState.error) {
+      updateTabBadge();
       envPanel.innerHTML = `
         <div class="card" style="padding:20px;display:flex;flex-direction:column;gap:10px">
           <div style="font-weight:600;color:var(--danger)">无法读取远端环境变量</div>
@@ -606,29 +1006,12 @@ function openServerDrawer(existing) {
     const snap = envState.snapshot;
     if (!snap) return;
 
-    const allRows = buildRenderRows();
-    const q = envState.query.trim().toLowerCase();
-    const filtered = allRows.filter(r => {
-      if (envState.filter === 'managed') {
-        const isManaged = r.effSource === 'managed_add' || r.effSource === 'managed_override' || r.effSource === 'managed_unset' || r.dirty;
-        if (!isManaged) return false;
-      } else if (envState.filter === 'dirty') {
-        if (!r.dirty) return false;
-      }
-      if (q) {
-        const hitKey = r.key.toLowerCase().includes(q);
-        const hitVal = !r.sensitive && String(r.effValue || '').toLowerCase().includes(q);
-        if (!hitKey && !hitVal) return false;
-      }
-      return true;
-    });
-
-    const managedCount = allRows.filter(r => r.effSource === 'managed_add' || r.effSource === 'managed_override' || r.effSource === 'managed_unset').length;
-    const diff = computePendingDiff();
+    const parsed = parseManagedEnvText(envState.editorText);
     const mountedList = Array.isArray(snap.mountedFiles) ? snap.mountedFiles : [];
+    const inhInfo = renderInheritedCountBadges(parsed);
 
     envPanel.innerHTML = `
-      ${envState.deploying ? `<div class="prod-alert">当前有发布任务正在执行：远端环境变量仅支持只读查看，暂禁止应用修改。</div>` : ''}
+      ${envState.deploying ? `<div class="prod-alert">当前有发布任务正在执行：远端环境变量仅支持只读查看，暂禁止应用或批量同步修改。</div>` : ''}
       <div class="env-meta-bar">
         <div class="env-meta-items">
           <span>用户：<strong class="mono">${esc(snap.user || curSrv.username)}</strong></span>
@@ -639,238 +1022,153 @@ function openServerDrawer(existing) {
         <button type="button" class="btn btn-sm" id="envRefreshBtn" ${envState.applying ? 'disabled' : ''}>${IC.refresh} 刷新</button>
       </div>
 
-      <div class="env-toolbar">
-        <div class="env-filter-group">
-          <button type="button" class="preset-chip${envState.filter === 'all' ? ' is-active' : ''}" data-env-filter="all">全部 (${allRows.length})</button>
-          <button type="button" class="preset-chip${envState.filter === 'managed' ? ' is-active' : ''}" data-env-filter="managed">仅已托管 (${managedCount})</button>
-          <button type="button" class="preset-chip${envState.filter === 'dirty' ? ' is-active' : ''}" data-env-filter="dirty">待提交 (${diff.total})</button>
-        </div>
-        <div class="env-search-wrap">
-          <div class="task-search" style="flex:1;max-width:240px">
-            <span class="task-search-ic">${IC.search}</span>
-            <input class="input" id="envSearchInput" value="${esc(envState.query)}" placeholder="搜索变量名或值…">
+      <div class="env-section-card">
+        <div class="env-section-hd">
+          <div class="env-section-title-group">
+            <span class="env-section-title">本程序托管（<code class="mono">~/.easydeploy_env</code>）</span>
+            <span class="badge badge-primary num" id="envManagedStats">导出 ${Object.keys(parsed.exports).length} · 屏蔽 ${parsed.unsets.size}</span>
           </div>
-          <button type="button" class="btn btn-sm btn-primary" id="envToggleAddBtn">${IC.plus} 新增变量</button>
+          <div class="env-section-actions">
+            <button type="button" class="btn btn-sm" id="envCopyBtn" title="复制当前编辑器配置到剪贴板">${IC.copy} 一键复制</button>
+            <button type="button" class="btn btn-sm" id="envFormatBtn" title="清理空行注释并按字母序整理为 KEY=VALUE">${IC.format} 整理格式</button>
+            <button type="button" class="btn btn-sm" id="envSyncBtn" title="将当前托管变量批量同步到同环境其他服务器">${IC.sync} 同步到其他服务器…</button>
+          </div>
+        </div>
+        <div class="field-hint env-editor-tip">
+          支持标准 <code class="mono">KEY=VALUE</code>，也兼容直接粘贴 <code class="mono">export KEY=VALUE</code>、<code class="mono">unset KEY</code> 与 <code class="mono"># 注释</code>；应用后将清理注释并按变量名排序写回远端（支持 <kbd>Ctrl+Enter</kbd>）。
+        </div>
+        <div class="env-editor-shell">
+          <div class="env-editor-gutter mono" id="envCodeGutter" aria-hidden="true"></div>
+          <div class="env-editor-stage">
+            <pre class="env-editor-hl mono" id="envCodeHighlight" aria-hidden="true"></pre>
+            <textarea class="env-editor-ta mono"
+                      id="envCodeTextarea"
+                      spellcheck="false"
+                      autocomplete="off"
+                      autocapitalize="off"
+                      wrap="off"
+                      placeholder="# 每行一条环境变量，例如：&#10;APP_ENV=prod&#10;JAVA_OPTS=-Xms512m -Xmx1g&#10;unset HTTP_PROXY"></textarea>
+          </div>
+        </div>
+        <div class="env-error-box" id="envEditorErrorBox" hidden></div>
+        <div class="env-apply-bar">
+          <div class="field-hint" id="envPendingSummary"></div>
+          <div style="display:flex;gap:8px">
+            <button type="button" class="btn btn-sm" id="envDiscardBtn">放弃修改</button>
+            <button type="button" class="btn btn-sm btn-primary" id="envApplyBtn">应用到远端</button>
+          </div>
         </div>
       </div>
 
-      ${envState.adding ? `
-        <div class="env-add-card">
-          <div style="font-size:12.5px;font-weight:600">新增或覆盖用户级环境变量</div>
-          <div class="env-add-grid">
-            <input class="input mono" id="envNewKey" value="${esc(envState.newKey)}" placeholder="变量名，如 JAVA_HOME">
-            <input class="input mono" id="envNewVal" value="${esc(envState.newVal)}" placeholder="变量值（按字面量保存，不支持换行）">
-            <div style="display:flex;gap:6px">
-              <button type="button" class="btn btn-sm btn-primary" id="envAddConfirmBtn">加入列表</button>
-              <button type="button" class="btn btn-sm" id="envAddCancelBtn">取消</button>
+      <details class="env-inherited-group" id="envInheritedDetails" ${envState.inheritedOpen ? 'open' : ''}>
+        <summary class="env-inherited-summary">
+          <div class="env-section-title-group">
+            <span class="env-inherited-arrow" aria-hidden="true">▸</span>
+            <span class="env-section-title">原环境自带（外部继承）</span>
+            <span id="envInheritedStats"><span class="badge num">共 ${inhInfo.total} 项</span>${inhInfo.badgesHTML ? ' ' + inhInfo.badgesHTML : ''}</span>
+          </div>
+          <span class="field-hint">来自远端系统与 shell 默认配置 · 展开可搜索、复制或覆盖/屏蔽</span>
+        </summary>
+        <div class="env-inherited-body">
+          <div class="env-inherited-toolbar">
+            <div class="task-search" style="flex:1;max-width:300px">
+              <span class="task-search-ic">${IC.search}</span>
+              <input class="input" id="envInheritedSearch" value="${esc(envState.inheritedQuery)}" placeholder="搜索原环境自带变量名或值…">
             </div>
+            <span class="field-hint">点击「覆盖到托管区」或「屏蔽」将自动写入上方编辑器，待确认应用后生效</span>
           </div>
-          ${envState.newErr ? `<div class="field-hint" style="color:var(--danger)">${esc(envState.newErr)}</div>` : ''}
-        </div>` : ''}
-
-      <div class="env-list">
-        ${filtered.length ? filtered.map(r => {
-          const isMasked = r.sensitive && !envState.revealed.has(r.key);
-          const inputDisabled = r.effSource === 'managed_unset' || r.effSource === 'removed';
-          const actionHTML = renderRowActionHTML(r.key, r.effSource, r.dirty, r.isNewDraft, r.protected);
-
-          return `
-            <div class="env-row${r.dirty ? ' is-dirty' : ''}${inputDisabled ? ' is-unset' : ''}" data-env-row="${esc(r.key)}">
-              <div class="env-row-head">
-                <div class="env-row-key">
-                  <span class="mono">${esc(r.key)}</span>
-                  ${sourceBadgeHTML(r.effSource)}
-                  ${r.sensitive ? `<span class="badge">敏感</span>` : ''}
-                  ${r.protected ? `<span class="badge">核心变量</span>` : ''}
-                  ${r.dirtyLabel ? `<span class="badge badge-warn" data-env-dirty-tag="${esc(r.key)}">${esc(r.dirtyLabel)}</span>` : `<span class="badge badge-warn" data-env-dirty-tag="${esc(r.key)}" hidden></span>`}
-                </div>
-                <div style="display:flex;gap:6px;align-items:center" data-env-act-box="${esc(r.key)}">
-                  ${actionHTML}
-                </div>
-              </div>
-              <div class="env-row-ctrl">
-                <div class="env-val-wrap">
-                  <input class="input mono${r.sensitive ? ' has-eye' : ''}"
-                         type="${isMasked ? 'password' : 'text'}"
-                         data-env-input="${esc(r.key)}"
-                         value="${esc(r.effValue)}"
-                         ${inputDisabled ? 'disabled' : ''}
-                         placeholder="${inputDisabled ? '已标记屏蔽 / 移除，应用后生效' : '空字符串'}">
-                  ${r.sensitive ? `<button type="button" class="env-eye-btn" data-env-eye="${esc(r.key)}" title="${isMasked ? '显示明文' : '隐藏掩码'}">${isMasked ? IC.eye : IC.eyeOff}</button>` : ''}
-                </div>
-              </div>
-              ${r.base && r.base.hasInherited && (r.effSource === 'managed_override' || r.effSource === 'managed_unset')
-                ? `<div class="field-hint mono">外部继承原值：${r.sensitive ? '******' : esc(r.base.inheritedValue || '(空)')}</div>`
-                : ''}
-            </div>`;
-        }).join('') : `<div style="padding:24px;text-align:center" class="field-hint">没有匹配的环境变量</div>`}
-      </div>
-
-      <div class="env-apply-bar">
-        <div class="field-hint" id="envPendingSummary"></div>
-        <div style="display:flex;gap:8px">
-          <button type="button" class="btn btn-sm" id="envDiscardBtn">放弃修改</button>
-          <button type="button" class="btn btn-sm btn-primary" id="envApplyBtn">应用到远端</button>
+          <div class="env-inherited-list" id="envInheritedList"></div>
         </div>
-      </div>
+      </details>
     `;
 
-    updateApplyBarOnly();
+    const ta = document.getElementById('envCodeTextarea');
+    if (ta) ta.value = envState.editorText;
+    refreshEditorDerivedUI();
 
     const refreshBtn = document.getElementById('envRefreshBtn');
     if (refreshBtn) refreshBtn.onclick = () => loadRemoteEnv(true);
 
-    envPanel.querySelectorAll('[data-env-filter]').forEach(btn => {
-      btn.onclick = () => {
-        envState.filter = btn.dataset.envFilter;
-        renderEnvPanel();
+    const hl = document.getElementById('envCodeHighlight');
+    const gutter = document.getElementById('envCodeGutter');
+    if (ta) {
+      ta.oninput = () => {
+        envState.editorText = ta.value;
+        refreshEditorDerivedUI();
       };
-    });
-
-    const searchInp = document.getElementById('envSearchInput');
-    if (searchInp) {
-      searchInp.oninput = () => {
-        const pos = searchInp.selectionStart;
-        envState.query = searchInp.value;
-        renderEnvPanel();
-        const nextInp = document.getElementById('envSearchInput');
-        if (nextInp) {
-          nextInp.focus();
-          if (typeof pos === 'number') nextInp.setSelectionRange(pos, pos);
+      ta.onscroll = () => {
+        if (hl) {
+          hl.scrollTop = ta.scrollTop;
+          hl.scrollLeft = ta.scrollLeft;
+        }
+        if (gutter) gutter.scrollTop = ta.scrollTop;
+      };
+      ta.onkeydown = e => {
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+          e.preventDefault();
+          applyRemoteEnvChanges();
         }
       };
     }
 
-    const addToggleBtn = document.getElementById('envToggleAddBtn');
-    if (addToggleBtn) {
-      addToggleBtn.onclick = () => {
-        envState.adding = !envState.adding;
-        envState.newErr = '';
-        renderEnvPanel();
-        if (envState.adding) {
-          const nk = document.getElementById('envNewKey');
-          if (nk) nk.focus();
-        }
+    const errBox = document.getElementById('envEditorErrorBox');
+    if (errBox) {
+      errBox.onclick = e => {
+        const btn = e.target.closest('[data-err-line]');
+        if (!btn) return;
+        const lineNo = parseInt(btn.dataset.errLine, 10);
+        if (lineNo > 0) scrollEditorToLine(lineNo);
       };
     }
 
-    const addCancelBtn = document.getElementById('envAddCancelBtn');
-    if (addCancelBtn) {
-      addCancelBtn.onclick = () => {
-        envState.adding = false;
-        envState.newKey = '';
-        envState.newVal = '';
-        envState.newErr = '';
-        renderEnvPanel();
-      };
-    }
-
-    const addConfirmBtn = document.getElementById('envAddConfirmBtn');
-    if (addConfirmBtn) {
-      addConfirmBtn.onclick = () => {
-        const kInp = document.getElementById('envNewKey');
-        const vInp = document.getElementById('envNewVal');
-        const key = (kInp ? kInp.value : envState.newKey).trim();
-        const val = vInp ? vInp.value : envState.newVal;
-        envState.newKey = key;
-        envState.newVal = val;
-
-        const keyErr = validateClientEnvKey(key);
-        if (keyErr) {
-          envState.newErr = keyErr;
-          renderEnvPanel();
+    const copyBtn = document.getElementById('envCopyBtn');
+    if (copyBtn) {
+      copyBtn.onclick = async () => {
+        const textToCopy = envState.editorText;
+        if (!textToCopy.trim()) {
+          toast('当前托管区为空，无需复制', 'err');
           return;
         }
-        if (/[\r\n\0]/.test(val)) {
-          envState.newErr = '变量值暂不支持包含换行符或空字符';
-          renderEnvPanel();
-          return;
-        }
-        envState.draftUnset.delete(key);
-        envState.draftRemove.delete(key);
-        envState.draftSet[key] = val;
-        envState.adding = false;
-        envState.newKey = '';
-        envState.newVal = '';
-        envState.newErr = '';
-        renderEnvPanel();
-      };
-    }
-
-    envPanel.querySelectorAll('[data-env-input]').forEach(inp => {
-      inp.oninput = () => {
-        const k = inp.dataset.envInput;
-        let v = inp.value;
-        if (/[\r\n\0]/.test(v)) {
-          v = v.replace(/[\r\n\0]/g, '');
-          inp.value = v;
-          toast('变量值不支持换行符或空字符，已自动过滤', 'err');
-        }
-        const base = getBaseItemMap().get(k);
-        envState.draftUnset.delete(k);
-        envState.draftRemove.delete(k);
-        if (base && base.source !== 'managed_unset' && v === base.value) {
-          delete envState.draftSet[k];
+        const ok = await copyTextToClipboard(textToCopy);
+        if (ok) {
+          const p = parseManagedEnvText(textToCopy);
+          const cnt = Object.keys(p.exports).length + p.unsets.size;
+          toast(p.errors.length === 0 && cnt > 0 ? `已复制 ${cnt} 项托管配置到剪贴板` : '已复制编辑器内容到剪贴板', 'ok');
         } else {
-          envState.draftSet[k] = v;
+          toast('复制失败，请手动选中文本框内容复制', 'err');
         }
-        const rowEl = envPanel.querySelector(`[data-env-row="${CSS.escape(k)}"]`);
-        const dirtyTag = envPanel.querySelector(`[data-env-dirty-tag="${CSS.escape(k)}"]`);
-        const actBox = envPanel.querySelector(`[data-env-act-box="${CSS.escape(k)}"]`);
-        const isDirty = Object.prototype.hasOwnProperty.call(envState.draftSet, k);
-        if (rowEl) rowEl.classList.toggle('is-dirty', isDirty);
-        if (dirtyTag) {
-          dirtyTag.hidden = !isDirty;
-          if (isDirty) {
-            dirtyTag.textContent = !base ? '待新增' : (base.source === 'managed_unset' ? '待启用' : '待修改');
-          }
-        }
-        if (actBox) {
-          const effSource = base ? base.source : 'managed_add';
-          actBox.innerHTML = renderRowActionHTML(k, effSource, isDirty, !base, Boolean(base && base.protected));
-        }
-        updateApplyBarOnly();
       };
-    });
+    }
 
-    envPanel.querySelectorAll('[data-env-eye]').forEach(btn => {
-      btn.onclick = () => {
-        const k = btn.dataset.envEye;
-        const nextShow = !envState.revealed.has(k);
-        if (nextShow) envState.revealed.add(k); else envState.revealed.delete(k);
-        const inp = envPanel.querySelector(`[data-env-input="${CSS.escape(k)}"]`);
-        if (inp) inp.type = nextShow ? 'text' : 'password';
-        btn.innerHTML = nextShow ? IC.eyeOff : IC.eye;
-        btn.title = nextShow ? '隐藏掩码' : '显示明文';
+    const formatBtn = document.getElementById('envFormatBtn');
+    if (formatBtn) {
+      formatBtn.onclick = () => {
+        const p = parseManagedEnvText(envState.editorText);
+        if (p.errors.length > 0) {
+          toast(`存在 ${p.errors.length} 处语法错误，请先修正后再整理格式`, 'err');
+          scrollEditorToLine(p.errors[0].lineNo);
+          return;
+        }
+        const formatted = formatManagedEnvText(p.exports, p.unsets);
+        envState.editorText = formatted;
+        if (ta) ta.value = formatted;
+        refreshEditorDerivedUI();
+        toast('已整理为标准排序格式', 'ok');
       };
-    });
+    }
 
-    envPanel.onclick = e => {
-      const btn = e.target.closest('[data-env-act]');
-      if (!btn || !envPanel.contains(btn)) return;
-      const act = btn.dataset.envAct;
-      const k = btn.dataset.envKey;
-      if (act === 'cancel-new' || act === 'revert') {
-        delete envState.draftSet[k];
-        envState.draftUnset.delete(k);
-        envState.draftRemove.delete(k);
-      } else if (act === 'remove') {
-        delete envState.draftSet[k];
-        envState.draftUnset.delete(k);
-        envState.draftRemove.add(k);
-      } else if (act === 'unset') {
-        delete envState.draftSet[k];
-        envState.draftRemove.delete(k);
-        envState.draftUnset.add(k);
-      }
-      renderEnvPanel();
-    };
+    const syncBtn = document.getElementById('envSyncBtn');
+    if (syncBtn) {
+      syncBtn.onclick = () => openSyncEnvModal();
+    }
 
     const discardBtn = document.getElementById('envDiscardBtn');
     if (discardBtn) {
       discardBtn.onclick = () => {
-        resetDrafts();
-        renderEnvPanel();
+        envState.editorText = envState.baseText;
+        if (ta) ta.value = envState.editorText;
+        refreshEditorDerivedUI();
+        toast('已恢复为远端当前托管配置', 'ok');
       };
     }
 
@@ -878,7 +1176,316 @@ function openServerDrawer(existing) {
     if (applyBtn) {
       applyBtn.onclick = () => applyRemoteEnvChanges();
     }
+
+    const detailsEl = document.getElementById('envInheritedDetails');
+    if (detailsEl) {
+      detailsEl.ontoggle = () => {
+        envState.inheritedOpen = detailsEl.open;
+      };
+    }
+
+    const inhSearchInp = document.getElementById('envInheritedSearch');
+    if (inhSearchInp) {
+      inhSearchInp.oninput = () => {
+        envState.inheritedQuery = inhSearchInp.value;
+        const listEl = document.getElementById('envInheritedList');
+        if (listEl) {
+          listEl.innerHTML = renderInheritedRowsHTML(parseManagedEnvText(envState.editorText));
+        }
+      };
+    }
+
+    const inhListEl = document.getElementById('envInheritedList');
+    if (inhListEl) {
+      inhListEl.onclick = async e => {
+        const eyeBtn = e.target.closest('[data-inh-eye]');
+        if (eyeBtn) {
+          const k = eyeBtn.dataset.inhEye;
+          if (envState.revealed.has(k)) envState.revealed.delete(k);
+          else envState.revealed.add(k);
+          inhListEl.innerHTML = renderInheritedRowsHTML(parseManagedEnvText(envState.editorText));
+          return;
+        }
+        const actBtn = e.target.closest('[data-inh-act]');
+        if (!actBtn) return;
+        const act = actBtn.dataset.inhAct;
+        const k = actBtn.dataset.inhKey;
+        const inhItem = getInheritedItems().find(x => x.key === k);
+        if (!inhItem) return;
+        const inhVal = inhItem.inheritedValue == null ? '' : String(inhItem.inheritedValue);
+
+        if (act === 'copy') {
+          const line = `${k}=${quoteEnvValueIfNeeded(inhVal)}`;
+          const ok = await copyTextToClipboard(line);
+          toast(ok ? `已复制 ${k} 到剪贴板` : '复制失败', ok ? 'ok' : 'err');
+        } else if (act === 'override') {
+          const p = parseManagedEnvText(envState.editorText);
+          if (Object.prototype.hasOwnProperty.call(p.exports, k) && p.firstSeen[k]) {
+            const targetLine = p.lines[p.firstSeen[k] - 1];
+            const eqOffset = targetLine ? targetLine.raw.indexOf('=') + 1 : undefined;
+            scrollEditorToLine(p.firstSeen[k], eqOffset);
+            toast(`已定位到托管变量 ${k}`, 'ok');
+          } else {
+            upsertManagedLineInEditor(k, 'set', inhVal);
+            toast(`已将 ${k} 加入上方托管编辑器，确认后点击「应用到远端」生效`, 'ok');
+          }
+        } else if (act === 'toggle-unset') {
+          if (inhItem.protected) return;
+          const p = parseManagedEnvText(envState.editorText);
+          if (p.unsets.has(k)) {
+            upsertManagedLineInEditor(k, 'remove_unset', '');
+            toast(`已从托管编辑器移除 unset ${k}`, 'ok');
+          } else {
+            upsertManagedLineInEditor(k, 'unset', '');
+            toast(`已添加 unset ${k} 到上方托管编辑器`, 'ok');
+          }
+        }
+      };
+    }
   };
+
+  function openSyncEnvModal() {
+    if (envState.deploying) {
+      toast('发布执行中，暂不允许同步远端环境变量', 'err');
+      return;
+    }
+    const parsed = parseManagedEnvText(envState.editorText);
+    if (parsed.errors.length > 0) {
+      toast(`存在 ${parsed.errors.length} 处语法错误，请先修正后再同步`, 'err');
+      scrollEditorToLine(parsed.errors[0].lineNo);
+      return;
+    }
+
+    const curSrv = collect();
+    const allServers = ((state.config && state.config.servers) || []).filter(x => x.id !== curSrv.id);
+    if (!allServers.length) {
+      toast('当前环境没有其他可同步的服务器', 'err');
+      return;
+    }
+
+    const expKeys = Object.keys(parsed.exports).sort();
+    const unsetKeys = Array.from(parsed.unsets).sort();
+    const envObj = (state.envs || []).find(e => e.id === state.activeEnv);
+    const isProd = Boolean(envObj && envObj.level === 'prod');
+    let syncMode = 'merge'; // merge | replace
+    let syncing = false;
+    const selectedIds = new Set(allServers.filter(hasValidConnFields).map(x => x.id));
+
+    const bodyHTML = `
+      <div class="env-sync-modal">
+        <div class="field-hint">
+          将当前编辑器中的 <strong>${expKeys.length}</strong> 项导出、<strong>${unsetKeys.length}</strong> 项屏蔽推送到同环境其他服务器（来源：${esc(curSrv.name || curSrv.host)}）。
+        </div>
+
+        <div class="field">
+          <label>同步模式</label>
+          <div class="env-sync-modes">
+            <label class="env-sync-mode-card is-active" data-sync-mode-card="merge">
+              <input type="radio" name="envSyncMode" value="merge" checked>
+              <div>
+                <div style="font-weight:600;font-size:13px">合并覆盖（推荐）</div>
+                <div class="field-hint">仅新增或更新当前配置中的变量，保留目标机原有的其他独有托管变量。</div>
+              </div>
+            </label>
+            <label class="env-sync-mode-card" data-sync-mode-card="replace">
+              <input type="radio" name="envSyncMode" value="replace">
+              <div>
+                <div style="font-weight:600;font-size:13px;color:var(--danger)">完全同步镜像</div>
+                <div class="field-hint">强制目标机 <code class="mono">~/.easydeploy_env</code> 与当前文本完全一致，目标机多余的托管变量将被移除。</div>
+              </div>
+            </label>
+          </div>
+        </div>
+
+        <div class="field">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <label style="margin:0">目标服务器（<span id="envSyncSelCount">${selectedIds.size}</span>/${allServers.length}）</label>
+            <div style="display:flex;gap:6px">
+              <button type="button" class="btn btn-sm btn-ghost" id="envSyncSelAll">全选可用</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="envSyncSelNone">清空</button>
+            </div>
+          </div>
+          <div class="env-sync-srv-list" id="envSyncSrvList">
+            ${allServers.map(s => {
+              const valid = hasValidConnFields(s);
+              return `
+                <label class="env-sync-srv-item${valid ? '' : ' is-disabled'}">
+                  <input type="checkbox" data-sync-srv="${esc(s.id)}" ${valid && selectedIds.has(s.id) ? 'checked' : ''} ${valid ? '' : 'disabled'}>
+                  <span style="font-weight:500">${esc(s.name || s.host)}</span>
+                  <span class="mono field-hint">${esc(s.username)}@${esc(s.host)}:${s.port || 22}</span>
+                  ${valid ? '' : '<span class="badge badge-danger" style="margin-left:auto">连接信息未补全</span>'}
+                </label>`;
+            }).join('')}
+          </div>
+        </div>
+
+        <div id="envSyncWarnBox" class="prod-alert" hidden></div>
+        <label class="env-sync-confirm-box" id="envSyncConfirmWrap" hidden>
+          <input type="checkbox" id="envSyncConfirmCheck">
+          <span id="envSyncConfirmText"></span>
+        </label>
+        <div id="envSyncResultBox" hidden></div>
+      </div>`;
+
+    openModal(
+      '批量同步环境变量到其他服务器',
+      bodyHTML,
+      `<button type="button" class="btn" id="envSyncCloseBtn">关闭</button>
+       <button type="button" class="btn btn-primary" id="envSyncStartBtn">开始同步</button>`
+    );
+
+    const warnBox = document.getElementById('envSyncWarnBox');
+    const confirmWrap = document.getElementById('envSyncConfirmWrap');
+    const confirmCheck = document.getElementById('envSyncConfirmCheck');
+    const confirmText = document.getElementById('envSyncConfirmText');
+    const startBtn = document.getElementById('envSyncStartBtn');
+    const closeBtn = document.getElementById('envSyncCloseBtn');
+    const selCountEl = document.getElementById('envSyncSelCount');
+    const resultBox = document.getElementById('envSyncResultBox');
+
+    const updateSyncModalState = () => {
+      document.querySelectorAll('[data-sync-mode-card]').forEach(card => {
+        card.classList.toggle('is-active', card.dataset.syncModeCard === syncMode);
+      });
+      if (selCountEl) selCountEl.textContent = String(selectedIds.size);
+
+      const isEmptyMerge = syncMode === 'merge' && expKeys.length === 0 && unsetKeys.length === 0;
+      const needsConfirm = isProd || syncMode === 'replace';
+
+      if (warnBox) {
+        if (isEmptyMerge) {
+          warnBox.hidden = false;
+          warnBox.textContent = '当前编辑器为空，「合并覆盖」模式不会执行任何变更；若要清空目标机托管环境变量，请切换为「完全同步镜像」。';
+        } else if (syncMode === 'replace' && expKeys.length === 0 && unsetKeys.length === 0) {
+          warnBox.hidden = false;
+          warnBox.textContent = '注意：当前编辑器为空，「完全同步镜像」将清空所选目标机 ~/.easydeploy_env 中的全部托管变量！';
+        } else if (isProd) {
+          warnBox.hidden = false;
+          warnBox.textContent = `当前处于生产环境「${envObj.name}」，同步将直接修改目标服务器远端环境变量。`;
+        } else {
+          warnBox.hidden = true;
+        }
+      }
+
+      if (confirmWrap && confirmText && confirmCheck) {
+        if (needsConfirm && !isEmptyMerge) {
+          confirmWrap.hidden = false;
+          confirmText.textContent = syncMode === 'replace'
+            ? `我已确认按「完全同步镜像」覆写所选 ${selectedIds.size} 台服务器的托管环境变量${isProd ? '（生产环境）' : ''}`
+            : `我已核对变量内容，确认向生产环境「${envObj.name}」的 ${selectedIds.size} 台服务器写入`;
+        } else {
+          confirmWrap.hidden = true;
+          confirmCheck.checked = false;
+        }
+      }
+
+      if (startBtn) {
+        const confirmOk = !needsConfirm || (confirmCheck && confirmCheck.checked);
+        startBtn.disabled = syncing || selectedIds.size === 0 || isEmptyMerge || !confirmOk;
+        startBtn.textContent = syncing ? '正在同步…' : `开始同步 (${selectedIds.size} 台)`;
+      }
+      if (closeBtn) closeBtn.disabled = syncing;
+    };
+
+    document.querySelectorAll('input[name="envSyncMode"]').forEach(radio => {
+      radio.onchange = () => {
+        syncMode = radio.value;
+        if (confirmCheck) confirmCheck.checked = false;
+        updateSyncModalState();
+      };
+    });
+
+    document.querySelectorAll('[data-sync-srv]').forEach(cb => {
+      cb.onchange = () => {
+        const id = cb.dataset.syncSrv;
+        if (cb.checked) selectedIds.add(id); else selectedIds.delete(id);
+        if (confirmCheck) confirmCheck.checked = false;
+        updateSyncModalState();
+      };
+    });
+
+    const selAllBtn = document.getElementById('envSyncSelAll');
+    if (selAllBtn) {
+      selAllBtn.onclick = () => {
+        document.querySelectorAll('[data-sync-srv]').forEach(cb => {
+          if (!cb.disabled) {
+            cb.checked = true;
+            selectedIds.add(cb.dataset.syncSrv);
+          }
+        });
+        if (confirmCheck) confirmCheck.checked = false;
+        updateSyncModalState();
+      };
+    }
+
+    const selNoneBtn = document.getElementById('envSyncSelNone');
+    if (selNoneBtn) {
+      selNoneBtn.onclick = () => {
+        document.querySelectorAll('[data-sync-srv]').forEach(cb => { cb.checked = false; });
+        selectedIds.clear();
+        if (confirmCheck) confirmCheck.checked = false;
+        updateSyncModalState();
+      };
+    }
+
+    if (confirmCheck) confirmCheck.onchange = updateSyncModalState;
+    if (closeBtn) closeBtn.onclick = () => { if (!syncing) closeModal(); };
+    document.getElementById('modalBackdrop').onclick = () => { if (!syncing) closeModal(); };
+    document.getElementById('modalCloseBtn').onclick = () => { if (!syncing) closeModal(); };
+
+    if (startBtn) {
+      startBtn.onclick = async () => {
+        if (syncing || selectedIds.size === 0) return;
+        syncing = true;
+        updateSyncModalState();
+        if (resultBox) {
+          resultBox.hidden = false;
+          resultBox.innerHTML = `<div class="field-hint">正在并发写入 ${selectedIds.size} 台服务器，请稍候…</div>`;
+        }
+        try {
+          const res = await API.syncServerEnv({
+            serverIds: Array.from(selectedIds),
+            mode: syncMode,
+            set: parsed.exports,
+            unset: unsetKeys
+          }, state.activeEnv);
+          const list = Array.isArray(res.results) ? res.results : [];
+          if (resultBox) {
+            resultBox.hidden = false;
+            resultBox.innerHTML = `
+              <div class="env-sync-summary">
+                <span>同步完成：成功 <strong>${res.succeeded || 0}</strong> 台${res.failed ? `，失败 <strong style="color:var(--danger)">${res.failed}</strong> 台` : ''}</span>
+              </div>
+              <div class="env-sync-results">
+                ${list.map(item => `
+                  <div class="env-sync-res-row">
+                    <div>
+                      <span style="font-weight:600">${esc(item.serverName || item.serverId)}</span>
+                      ${item.host ? `<span class="mono field-hint">(${esc(item.host)})</span>` : ''}
+                    </div>
+                    ${item.ok
+                      ? `<span class="badge badge-ok num">成功 · 已托管 ${item.managedCount || 0} 项</span>`
+                      : `<span class="badge badge-danger" title="${esc(item.error || '')}">失败：${esc(item.error || '未知错误')}</span>`}
+                  </div>`).join('')}
+              </div>`;
+          }
+          toast(`批量同步完成：${res.succeeded || 0}/${res.total || list.length} 台成功`, res.failed ? 'err' : 'ok');
+        } catch (e) {
+          if (resultBox) {
+            resultBox.hidden = false;
+            resultBox.innerHTML = `<div class="badge badge-danger">批量同步请求失败：${esc(e.message)}</div>`;
+          }
+          toast('批量同步失败：' + e.message, 'err');
+        } finally {
+          syncing = false;
+          if (confirmCheck) confirmCheck.checked = false;
+          updateSyncModalState();
+        }
+      };
+    }
+
+    updateSyncModalState();
+  }
 
   async function loadRemoteEnv(force) {
     const curSrv = collect();
@@ -896,9 +1503,7 @@ function openServerDrawer(existing) {
     envState.applying = false;
     envState.loading = true;
     envState.error = '';
-    if (envState.loadedSig && envState.loadedSig !== sig) {
-      resetDrafts();
-    }
+    const sigChanged = Boolean(envState.loadedSig && envState.loadedSig !== sig);
     renderEnvPanel();
 
     try {
@@ -906,6 +1511,12 @@ function openServerDrawer(existing) {
       if (!isDrawerAlive() || seq !== envState.loadSeq) return;
       envState.snapshot = res.snapshot;
       envState.deploying = Boolean(res.deploying);
+      const { exportsMap, unsets } = getManagedBaseInfo();
+      const nextBaseText = formatManagedEnvText(exportsMap, unsets);
+      if (force || sigChanged || !envState.loadedSig || envState.editorText === envState.baseText) {
+        envState.editorText = nextBaseText;
+      }
+      envState.baseText = nextBaseText;
       envState.loadedSig = sig;
       envState.loading = false;
       renderEnvPanel();
@@ -918,25 +1529,46 @@ function openServerDrawer(existing) {
   }
 
   async function applyRemoteEnvChanges() {
+    if (envState.confirming || envState.applying || envState.deploying) return;
     const diff = computePendingDiff();
-    if (diff.total === 0 || envState.applying) return;
+    if (diff.parsed.errors.length > 0) {
+      toast(`存在 ${diff.parsed.errors.length} 处语法错误，请修正后再应用`, 'err');
+      scrollEditorToLine(diff.parsed.errors[0].lineNo);
+      return;
+    }
+    if (diff.total === 0) return;
 
-    const envObj = (state.envs || []).find(e => e.id === state.activeEnv);
-    if (envObj && envObj.level === 'prod') {
-      const preview = diff.summaryLines.slice(0, 8).join('；') + (diff.summaryLines.length > 8 ? ` 等共 ${diff.summaryLines.length} 项` : '');
-      const ok = await confirmDialog(
-        '生产环境修改确认',
-        `当前处于生产环境「${envObj.name}」，确定要向远端服务器写入以下 ${diff.total} 项环境变量变更吗？\n${preview}`,
-        '确认写入远端',
-        true
-      );
-      if (!ok || !isDrawerAlive()) return;
+    envState.confirming = true;
+    try {
+      if (diff.isClearingAll) {
+        const okClear = await confirmDialog(
+          '清空托管环境变量',
+          '当前编辑器为空，应用后将清空远端 ~/.easydeploy_env 中的全部托管环境变量，原覆盖项将恢复继承。确定继续吗？',
+          '确认清空',
+          true
+        );
+        if (!okClear || !isDrawerAlive()) return;
+      }
+
+      const envObj = (state.envs || []).find(e => e.id === state.activeEnv);
+      if (envObj && envObj.level === 'prod') {
+        const preview = diff.summaryLines.slice(0, 8).join('；') + (diff.summaryLines.length > 8 ? ` 等共 ${diff.summaryLines.length} 项` : '');
+        const ok = await confirmDialog(
+          '生产环境修改确认',
+          `当前处于生产环境「${envObj.name}」，确定要向远端服务器写入以下 ${diff.total} 项环境变量变更吗？\n${preview}`,
+          '确认写入远端',
+          true
+        );
+        if (!ok || !isDrawerAlive()) return;
+      }
+    } finally {
+      envState.confirming = false;
     }
 
     const curSrv = collect();
     const seq = ++envState.applySeq;
     envState.applying = true;
-    updateApplyBarOnly();
+    refreshEditorDerivedUI();
 
     try {
       const res = await API.applyServerEnv({
@@ -947,9 +1579,11 @@ function openServerDrawer(existing) {
       }, state.activeEnv);
       if (!isDrawerAlive() || seq !== envState.applySeq) return;
       envState.snapshot = res.snapshot;
+      const { exportsMap, unsets } = getManagedBaseInfo();
+      envState.baseText = formatManagedEnvText(exportsMap, unsets);
+      envState.editorText = envState.baseText;
       envState.loadedSig = buildConnSignature(curSrv);
       envState.applying = false;
-      resetDrafts();
       renderEnvPanel();
       toast('远端用户环境变量已更新并生效', 'ok');
     } catch (e) {
@@ -960,7 +1594,7 @@ function openServerDrawer(existing) {
         renderEnvPanel();
         toast('发布执行中，暂不允许修改远端环境变量', 'err');
       } else {
-        updateApplyBarOnly();
+        refreshEditorDerivedUI();
         toast('应用失败：' + e.message, 'err');
       }
     }

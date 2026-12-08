@@ -184,6 +184,40 @@ func TestValidateRemoteEnvApplyRequest(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("expected valid request to pass, got %v", err)
 	}
+
+	// Replace 模式校验：允许空配置（清空托管文件）、拒绝同时传入 Remove、拒绝冲突与受保护键 unset
+	if err := ValidateRemoteEnvApplyRequest(RemoteEnvApplyRequest{Replace: true}); err != nil {
+		t.Fatalf("expected empty replace request to pass, got %v", err)
+	}
+	if err := ValidateRemoteEnvApplyRequest(RemoteEnvApplyRequest{
+		Replace: true,
+		Remove:  []string{"OLD_KEY"},
+	}); err == nil {
+		t.Fatalf("expected replace request with remove list to fail")
+	}
+	if err := ValidateRemoteEnvApplyRequest(RemoteEnvApplyRequest{
+		Replace: true,
+		Unset:   []string{"HOME"},
+	}); err == nil {
+		t.Fatalf("expected replace request with protected unset to fail")
+	}
+	if err := ValidateRemoteEnvApplyRequest(RemoteEnvApplyRequest{
+		Replace: true,
+		Set:     map[string]string{"DUP": "1"},
+		Unset:   []string{"DUP"},
+	}); err == nil {
+		t.Fatalf("expected replace request with Set/Unset conflict to fail")
+	}
+
+	// 空集合渲染校验
+	emptyRendered, err := RenderManagedEnvFile(nil, nil)
+	if err != nil {
+		t.Fatalf("RenderManagedEnvFile(nil, nil) failed: %v", err)
+	}
+	parsedExports, parsedUnsets, err := ParseManagedEnvFile(emptyRendered)
+	if err != nil || len(parsedExports) != 0 || len(parsedUnsets) != 0 {
+		t.Fatalf("unexpected parse result for empty rendered file: exports=%v unsets=%v err=%v", parsedExports, parsedUnsets, err)
+	}
 }
 
 func TestGeneratedScriptsSafetyContracts(t *testing.T) {

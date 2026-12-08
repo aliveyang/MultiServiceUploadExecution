@@ -99,11 +99,12 @@ type RemoteEnvSnapshot struct {
 	Items        []RemoteEnvItem `json:"items"`
 }
 
-// RemoteEnvApplyRequest 远端用户级环境变量增量调整请求
+// RemoteEnvApplyRequest 远端用户级环境变量调整请求（支持增量变更与全量替换）
 type RemoteEnvApplyRequest struct {
-	Set    map[string]string `json:"set,omitempty"`
-	Unset  []string          `json:"unset,omitempty"`
-	Remove []string          `json:"remove,omitempty"`
+	Set     map[string]string `json:"set,omitempty"`
+	Unset   []string          `json:"unset,omitempty"`
+	Remove  []string          `json:"remove,omitempty"`
+	Replace bool              `json:"replace,omitempty"`
 }
 
 // ValidateEnvKey 校验 POSIX 环境变量名合法性并阻断内部保留键
@@ -154,9 +155,13 @@ func IsSensitiveEnvKey(key string) bool {
 	return false
 }
 
-// ValidateRemoteEnvApplyRequest 校验远端环境变量增量修改请求
+// ValidateRemoteEnvApplyRequest 校验远端环境变量修改请求
 func ValidateRemoteEnvApplyRequest(req RemoteEnvApplyRequest) error {
-	if len(req.Set) == 0 && len(req.Unset) == 0 && len(req.Remove) == 0 {
+	if req.Replace {
+		if len(req.Remove) > 0 {
+			return fmt.Errorf("完全同步模式不支持同时传入 remove 列表")
+		}
+	} else if len(req.Set) == 0 && len(req.Unset) == 0 && len(req.Remove) == 0 {
 		return fmt.Errorf("未提交任何环境变量变更")
 	}
 
@@ -773,7 +778,7 @@ func FetchRemoteUserEnv(ctx context.Context, server config.ServerConfig) (*Remot
 	return snap, nil
 }
 
-// ApplyRemoteUserEnv 将增量环境变量变更原子写回远端 ~/.easydeploy_env 并幂等挂载 rc，再回读最新快照
+// ApplyRemoteUserEnv 将环境变量变更原子写回远端 ~/.easydeploy_env 并幂等挂载 rc，再回读最新快照
 func ApplyRemoteUserEnv(ctx context.Context, server config.ServerConfig, req RemoteEnvApplyRequest) (*RemoteEnvSnapshot, error) {
 	if err := ValidateRemoteEnvApplyRequest(req); err != nil {
 		return nil, err
@@ -785,14 +790,22 @@ func ApplyRemoteUserEnv(ctx context.Context, server config.ServerConfig, req Rem
 	}
 	defer client.Close()
 
-	_, managedExports, managedUnsets, err := probeRemoteEnvOnClient(ctx, client)
-	if err != nil {
-		return nil, err
-	}
-
-	for _, k := range req.Remove {
-		delete(managedExports, k)
-		delete(managedUnsets, k)
+	var (
+		managedExports map[string]string
+		managedUnsets  map[string]bool
+	)
+	if req.Replace {
+		managedExports = make(map[string]string, len(req.Set))
+		managedUnsets = make(map[string]bool, len(req.Unset))
+	} else {
+		_, managedExports, managedUnsets, err = probeRemoteEnvOnClient(ctx, client)
+		if err != nil {
+			return nil, err
+		}
+		for _, k := range req.Remove {
+			delete(managedExports, k)
+			delete(managedUnsets, k)
+		}
 	}
 	for _, k := range req.Unset {
 		delete(managedExports, k)

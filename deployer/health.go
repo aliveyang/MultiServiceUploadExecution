@@ -137,6 +137,11 @@ func shellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
 }
 
+var directHealthDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	d := net.Dialer{Timeout: 5 * time.Second}
+	return d.DialContext(ctx, network, addr)
+}
+
 func probeTCP(ctx context.Context, sshClient *SSHClient, server config.ServerConfig, port int) (string, error) {
 	if sshClient != nil {
 		addr := fmt.Sprintf("127.0.0.1:%d", port)
@@ -154,8 +159,7 @@ func probeTCP(ctx context.Context, sshClient *SSHClient, server config.ServerCon
 			var directErr error
 			if host := strings.TrimSpace(server.Host); host != "" && !isLoopbackTargetHost(host) {
 				directAddr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
-				d := net.Dialer{Timeout: 5 * time.Second}
-				dConn, dErr := d.DialContext(ctx, "tcp", directAddr)
+				dConn, dErr := directHealthDialContext(ctx, "tcp", directAddr)
 				if dErr == nil {
 					_ = dConn.Close()
 					return fmt.Sprintf("直连兜底(%s)", directAddr), nil
@@ -253,7 +257,7 @@ func probeHTTP(ctx context.Context, sshClient *SSHClient, server config.ServerCo
 				} else {
 					altURL.Host = srvHost
 				}
-				if dErr := doHTTPGetOnce(ctx, nil, altURL.String()); dErr == nil {
+				if dErr := doHTTPGetOnce(ctx, directHealthDialContext, altURL.String()); dErr == nil {
 					return fmt.Sprintf("直连兜底(%s)", altURL.Host), nil
 				} else {
 					directErr = dErr

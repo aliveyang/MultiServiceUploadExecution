@@ -222,6 +222,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/servers/test-all", s.handleTestAllServers)
 	mux.HandleFunc("POST /api/servers/env/list", s.handleServerEnvList)
 	mux.HandleFunc("POST /api/servers/env/apply", s.handleServerEnvApply)
+	mux.HandleFunc("POST /api/servers/env/sync", s.handleServerEnvSync)
 
 	// 发布任务模板管理
 	mux.HandleFunc("GET /api/templates", s.handleListTemplates)
