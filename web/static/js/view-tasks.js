@@ -9,17 +9,31 @@ const STEP_SHORT_LABEL = {
 
 function getFilteredTasks(tasks) {
   const q = (state.taskQuery || '').trim().toLowerCase();
-  if (!q) return tasks;
+  const catFilter = (state.taskCategoryFilter || '').trim().toLowerCase();
+  const tagFilter = (state.taskTagFilter || '').trim();
   return tasks.filter(t => {
+    if (catFilter && (t.category || 'script').toLowerCase() !== catFilter) {
+      return false;
+    }
+    if (tagFilter && !(t.tags || []).includes(tagFilter)) {
+      return false;
+    }
+    if (!q) return true;
     const name = (t.name || '').toLowerCase();
     const cat = (CATEGORY_LABEL[t.category] || t.category || '').toLowerCase();
-    return name.includes(q) || cat.includes(q);
+    const tags = (t.tags || []).join(' ').toLowerCase();
+    return name.includes(q) || cat.includes(q) || tags.includes(q);
   });
 }
 
+const STRATEGY_BADGE = {
+  rolling: '逐台滚动',
+  canary: '金丝雀'
+};
+
 function renderTaskRowsHTML(visibleTasks, servers, validSel) {
   if (visibleTasks.length === 0) {
-    return `<div style="padding:28px;text-align:center" class="field-hint">没有匹配「${esc(state.taskQuery)}」的发布任务</div>`;
+    return `<div style="padding:28px;text-align:center" class="field-hint">没有匹配当前筛选条件的发布任务</div>`;
   }
   return visibleTasks.map(t => {
     const checked = validSel.has(t.id);
@@ -31,14 +45,19 @@ function renderTaskRowsHTML(visibleTasks, servers, validSel) {
     }).join('');
     const enabledSteps = (t.steps || []).filter(st => st.enabled !== false);
     const stepChain = enabledSteps.map(st => `<span class="step-chip">${esc(STEP_SHORT_LABEL[st.type] || st.type)}</span>`).join('<span class="step-chain-sep">→</span>');
+    const stgBadge = STRATEGY_BADGE[t.deployStrategy] ? `<span class="badge badge-warn">${STRATEGY_BADGE[t.deployStrategy]}</span>` : '';
+    const tagBadges = (t.tags || []).map(tag => `<span class="badge">${esc(tag)}</span>`).join('');
 
     return `
-      <div class="task-row">
+      <div class="task-row" draggable="true" data-task-row="${esc(t.id)}">
+        <span class="task-drag-handle" title="拖拽调整顺序">${IC.grip}</span>
         <input type="checkbox" class="task-chk" data-tid="${esc(t.id)}" ${checked ? 'checked' : ''} style="width:16px;height:16px;cursor:pointer">
         <div class="task-main">
           <div class="task-title-line">
             <span class="task-name" data-edit-task="${esc(t.id)}">${esc(t.name)}</span>
             <span class="badge">${esc(CATEGORY_LABEL[t.category] || '任务')}</span>
+            ${stgBadge}
+            ${tagBadges}
             ${stepChain ? `<span class="step-chain">${stepChain}</span>` : `<span class="field-hint">0 个启用步骤</span>`}
           </div>
           <div class="task-meta">
@@ -62,9 +81,6 @@ function renderTasksView(root) {
 
   const validSel = new Set(state.selectedTaskIds);
   const selectedTasks = tasks.filter(t => validSel.has(t.id));
-  if (tasks.length < 4 && state.taskQuery) {
-    state.taskQuery = '';
-  }
   const visibleTasks = getFilteredTasks(tasks);
 
   let bodyHTML = '';
@@ -108,17 +124,32 @@ function renderTasksView(root) {
         <button class="btn btn-ghost btn-sm" id="managePresetsBtn">管理组合</button>
       </div>`;
 
+    const allTags = [...new Set(tasks.flatMap(t => t.tags || []).filter(Boolean))];
+    const filterStrip = `
+      <div class="filter-strip">
+        <button type="button" class="filter-pill${!state.taskCategoryFilter ? ' is-active' : ''}" data-cat-filter="">全部分类</button>
+        ${['java', 'web', 'docker', 'script'].map(cat =>
+          `<button type="button" class="filter-pill${state.taskCategoryFilter === cat ? ' is-active' : ''}" data-cat-filter="${cat}">${esc(CATEGORY_LABEL[cat])}</button>`
+        ).join('')}
+        ${allTags.length ? `<span style="width:1px;height:16px;background:var(--border);margin:0 4px"></span>` : ''}
+        ${allTags.map(tag =>
+          `<button type="button" class="filter-pill${state.taskTagFilter === tag ? ' is-active' : ''}" data-tag-filter="${esc(tag)}">#${esc(tag)}</button>`
+        ).join('')}
+      </div>`;
+
     const toolbar = `
       <div class="task-toolbar">
-        <label style="display:inline-flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer;color:var(--text-2)">
-          <input type="checkbox" id="taskSelectAllChk" style="width:15px;height:15px;cursor:pointer">
-          <span id="taskSelectAllLabel" class="num">全选可见（${visibleTasks.filter(t => validSel.has(t.id)).length}/${visibleTasks.length}）</span>
-        </label>
-        ${tasks.length >= 4 ? `
-          <div class="task-search">
-            <span class="task-search-ic">${IC.search}</span>
-            <input class="input" id="taskSearchInput" placeholder="搜索任务名或类型…" value="${esc(state.taskQuery || '')}">
-          </div>` : ''}
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+          <label style="display:inline-flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer;color:var(--text-2)">
+            <input type="checkbox" id="taskSelectAllChk" style="width:15px;height:15px;cursor:pointer">
+            <span id="taskSelectAllLabel" class="num">全选可见（${visibleTasks.filter(t => validSel.has(t.id)).length}/${visibleTasks.length}）</span>
+          </label>
+          ${filterStrip}
+        </div>
+        <div class="task-search">
+          <span class="task-search-ic">${IC.search}</span>
+          <input class="input" id="taskSearchInput" placeholder="搜索任务名或标签…" value="${esc(state.taskQuery || '')}">
+        </div>
       </div>`;
 
     bodyHTML = `
@@ -129,17 +160,24 @@ function renderTasksView(root) {
       </div>`;
   }
 
+  const envObj = state.envs.find(e => e.id === state.activeEnv) || { level: 'test' };
+  const isProd = envObj.level === 'prod';
+  const prodMustPick = isProd && selectedTasks.length === 0 && !state.activePresetId;
+  const deployBtnLabel = selectedTasks.length
+    ? `发布已选（${selectedTasks.length}）`
+    : (isProd ? '请先勾选任务' : '发布全部');
+
   root.innerHTML = `
     <div class="page">
       <div class="page-head">
         <div>
           <h1 class="page-title">发布台</h1>
-          <div class="page-sub num">已选 ${selectedTasks.length} 个任务 · 绑定与步骤改动实时自动保存</div>
+          <div class="page-sub num">已选 ${selectedTasks.length} 个任务 · 绑定与步骤改动实时自动保存${isProd ? ' · 生产环境禁止未勾选全量误发' : ''}</div>
         </div>
         <div class="page-actions">
           <button class="btn" id="manageTplsBtn">管理模板</button>
           <button class="btn" id="newTaskBtn">${IC.plus} 新建任务</button>
-          <button class="btn btn-primary" id="deploySelectedBtn" ${tasks.length === 0 ? 'disabled' : ''}>${IC.play} ${selectedTasks.length ? `发布已选（${selectedTasks.length}）` : '发布全部'}</button>
+          <button class="btn btn-primary" id="deploySelectedBtn" ${(tasks.length === 0 || prodMustPick) ? 'disabled' : ''}>${IC.play} ${deployBtnLabel}</button>
         </div>
       </div>
       ${bodyHTML}
@@ -212,7 +250,40 @@ function renderTasksView(root) {
     bodyEl.querySelectorAll('[data-deploy-one]').forEach(el => {
       el.onclick = () => openDeployConfirmDrawer({ taskIds: [el.dataset.deployOne] });
     });
+
+    let dragTaskId = '';
+    bodyEl.querySelectorAll('[data-task-row]').forEach(row => {
+      row.ondragstart = () => { dragTaskId = row.dataset.taskRow; row.classList.add('is-dragging'); };
+      row.ondragend = () => { row.classList.remove('is-dragging'); dragTaskId = ''; };
+      row.ondragover = e => { e.preventDefault(); };
+      row.ondrop = e => {
+        e.preventDefault();
+        const toId = row.dataset.taskRow;
+        if (!dragTaskId || !toId || dragTaskId === toId) return;
+        const fromIdx = tasks.findIndex(x => x.id === dragTaskId);
+        const toIdx = tasks.findIndex(x => x.id === toId);
+        if (fromIdx < 0 || toIdx < 0) return;
+        const moved = tasks.splice(fromIdx, 1)[0];
+        tasks.splice(toIdx, 0, moved);
+        scheduleAutoSave();
+        renderCurrentView();
+      };
+    });
   };
+
+  root.querySelectorAll('[data-cat-filter]').forEach(btn => {
+    btn.onclick = () => {
+      state.taskCategoryFilter = btn.dataset.catFilter;
+      renderCurrentView();
+    };
+  });
+  root.querySelectorAll('[data-tag-filter]').forEach(btn => {
+    btn.onclick = () => {
+      const t = btn.dataset.tagFilter;
+      state.taskTagFilter = state.taskTagFilter === t ? '' : t;
+      renderCurrentView();
+    };
+  });
 
   syncSelectAllState();
   bindRowEvents();
@@ -609,6 +680,8 @@ function openTaskEditorDrawer(taskId) {
       : `<span class="field-hint">暂无服务器，请先到「服务器池」添加后再绑定。</span>`;
 
     const stepsHTML = (task.steps || []).map((st, idx) => renderStepCard(st, idx)).join('');
+    const customVarKeys = Object.keys((state.config && state.config.variables) || {});
+    const varTips = ['${ENV_NAME}', '${SERVER_HOST}', '${SERVER_NAME}', '${TASK_NAME}', '${RUN_ID}', ...customVarKeys.map(k => '${' + k + '}')];
 
     body.innerHTML = `
       <div class="card" style="padding:14px;display:flex;flex-direction:column;gap:12px">
@@ -627,8 +700,22 @@ function openTaskEditorDrawer(taskId) {
             </select>
           </div>
         </div>
+        <div class="grid-2">
+          <div class="field">
+            <label>多机发布策略</label>
+            <select class="select" id="edTaskStrategy">
+              <option value=""${(!task.deployStrategy || task.deployStrategy === 'parallel') ? ' selected' : ''}>并发全量（同时发布所有目标机）</option>
+              <option value="rolling"${task.deployStrategy === 'rolling' ? ' selected' : ''}>逐台滚动（前一台失败即熔断）</option>
+              <option value="canary"${task.deployStrategy === 'canary' ? ' selected' : ''}>金丝雀（先发首台，人工确认后再发其余）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>标签分类（逗号分隔，可选）</label>
+            <input class="input" id="edTaskTags" value="${esc((task.tags || []).join(', '))}" placeholder="例如 核心, 网关, 定时">
+          </div>
+        </div>
         <div class="field">
-          <label>项目本地目录（本机命令和相对上传路径都默认从这里起步，无需手写 cd）</label>
+          <label>项目本地目录（支持相对“本机项目根目录”的路径，无需手写 cd）</label>
           <div style="display:flex;gap:8px">
             <input class="input mono" id="edTaskWorkDir" value="${esc(task.workDir || '')}" placeholder="例如 D:\\projects\\my-app">
             <button class="btn" type="button" id="edPickWorkDir">浏览</button>
@@ -638,6 +725,7 @@ function openTaskEditorDrawer(taskId) {
           <label>目标服务器（可同时选多台，一对多发布）</label>
           <div style="display:flex;gap:6px;flex-wrap:wrap">${srvSelHTML}</div>
         </div>
+        <div class="field-hint">可用变量占位符：<code class="mono">${esc(varTips.join('  '))}</code></div>
       </div>
 
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
@@ -662,6 +750,7 @@ function openTaskEditorDrawer(taskId) {
     '所有修改即时自动保存，无需额外点击保存按钮',
     '',
     `<button class="btn btn-danger btn-sm" id="edDeleteTaskBtn" style="margin-right:auto">${IC.trash} 删除任务</button>
+     <button class="btn" id="edSyncTaskBtn">同步到环境</button>
      <button class="btn" id="edSaveTplBtn">存为模板</button>
      <button class="btn" id="edDupTaskBtn">复制任务</button>
      <button class="btn btn-primary" id="edDeployTaskBtn">${IC.play} 立即发布</button>`
@@ -683,6 +772,38 @@ function openTaskEditorDrawer(taskId) {
     closeDrawer();
     scheduleAutoSave(true);
     renderCurrentView();
+  };
+  document.getElementById('edSyncTaskBtn').onclick = () => {
+    const task = getTask();
+    if (!task) return;
+    const otherEnvs = (state.envs || []).filter(e => e.id !== state.activeEnv);
+    if (!otherEnvs.length) {
+      toast('当前只有一个环境，请先新建其他环境后再同步');
+      return;
+    }
+    openModal(
+      `同步任务到其他环境：${task.name}`,
+      `<div class="field">
+         <label>选择目标环境（将复制步骤、标签与策略，保留目标环境已有的服务器绑定）</label>
+         <select class="select" id="syncTargetEnv">
+           ${otherEnvs.map(e => `<option value="${esc(e.id)}">${esc(e.name)} (${esc(e.id)})</option>`).join('')}
+         </select>
+       </div>`,
+      `<button class="btn" id="syncCancelBtn">取消</button>
+       <button class="btn btn-primary" id="syncConfirmBtn">确认同步</button>`
+    );
+    document.getElementById('syncCancelBtn').onclick = closeModal;
+    document.getElementById('syncConfirmBtn').onclick = async () => {
+      const targetEnv = document.getElementById('syncTargetEnv').value;
+      try {
+        await flushAutoSave();
+        await API.syncTasks({ targetEnv, taskIds: [task.id] }, state.activeEnv);
+        closeModal();
+        toast(`已将「${task.name}」同步到环境 ${targetEnv}`, 'ok');
+      } catch (e) {
+        toast('同步失败：' + e.message, 'err');
+      }
+    };
   };
   document.getElementById('edSaveTplBtn').onclick = () => {
     const task = getTask();
@@ -770,9 +891,26 @@ function renderStepCard(st, idx) {
         </label>
       </div>
       <details class="step-adv">
-        <summary>排除规则（可选，如 *.log, *.map）</summary>
-        <div class="field" style="margin-top:8px">
-          <input class="input mono" data-st-csv="exclude" data-idx="${idx}" value="${esc((st.exclude || []).join(', '))}" placeholder="用逗号分隔，例如 .git, node_modules, *.map">
+        <summary>传输加速、备份轮转与排除规则</summary>
+        <div style="margin-top:8px;display:flex;flex-direction:column;gap:8px">
+          <div class="grid-2">
+            <div class="field">
+              <label>传输模式</label>
+              <select class="select" data-st-field="transferMode" data-idx="${idx}">
+                <option value="sftp"${(!st.transferMode || st.transferMode === 'sftp') ? ' selected' : ''}>标准 SFTP 传输</option>
+                <option value="archive"${st.transferMode === 'archive' ? ' selected' : ''}>tar.gz 压缩传输（大目录/多小文件加速）</option>
+                <option value="incremental"${st.transferMode === 'incremental' ? ' selected' : ''}>增量同步（跳过未变更文件）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>保留最近备份数（0 表示不自动清理）</label>
+              <input class="input" type="number" min="0" data-st-num="backupKeep" data-idx="${idx}" value="${st.backupKeep != null ? st.backupKeep : ''}" placeholder="5">
+            </div>
+          </div>
+          <div class="field">
+            <label>排除规则（如 .git, node_modules, *.map）</label>
+            <input class="input mono" data-st-csv="exclude" data-idx="${idx}" value="${esc((st.exclude || []).join(', '))}" placeholder="用逗号分隔，例如 .git, node_modules, *.map">
+          </div>
         </div>
       </details>`;
   } else if (st.type === 'remote_cmd') {
@@ -860,6 +998,18 @@ function bindTaskEditorEvents(getTask, rerender) {
     task.category = e.target.value;
     syncTaskView();
   };
+  document.getElementById('edTaskStrategy').onchange = e => {
+    const task = getTask();
+    if (!task) return;
+    task.deployStrategy = e.target.value;
+    syncTaskView();
+  };
+  document.getElementById('edTaskTags').oninput = e => {
+    const task = getTask();
+    if (!task) return;
+    task.tags = e.target.value.split(',').map(x => x.trim()).filter(Boolean);
+    syncTaskView();
+  };
   document.getElementById('edTaskWorkDir').oninput = e => {
     const task = getTask();
     if (!task) return;
@@ -904,7 +1054,7 @@ function bindStepListEvents(body, getTarget, hooks, rerender) {
       const type = btn.dataset.addStep;
       const step = { id: uid('st'), type, name: STEP_META[type].label };
       if (type === 'local_cmd') { step.runOnce = true; step.command = ''; }
-      if (type === 'upload') { step.backupRemote = true; }
+      if (type === 'upload') { step.backupRemote = true; step.backupKeep = 5; }
       if (type === 'health_check') { step.checkMode = 'tcp'; step.checkPort = 8080; step.timeoutSec = 60; step.intervalSec = 2; }
       target.steps = target.steps || [];
       target.steps.push(step);

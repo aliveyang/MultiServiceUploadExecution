@@ -741,3 +741,112 @@ func TestServerEnvEndpointsSecurityAndFlow(t *testing.T) {
 		t.Fatalf("expected unmatched masked server to return 400, got %d: %s", rr.Code, rr.Body.String())
 	}
 }
+
+func TestV24NewEndpoints_ProdGuardPreflightSyncMergeAndHistoryExport(t *testing.T) {
+	srv, h := newTestServer(t)
+
+	// 1. 创建 prod 环境并验证无确认标识时禁止发布，传入正确 prodConfirm 后放行
+	rr := doJSONReq(t, h, http.MethodPost, "/api/envs", map[string]any{"id": "prod", "name": "生产环境", "level": "prod"}, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("create prod failed: %d %s", rr.Code, rr.Body.String())
+	}
+	prodCfg := config.DefaultEnvConfig("prod", "生产环境", config.EnvLevelProd)
+	prodCfg.Variables = map[string]string{"HELLO": "world"}
+	prodCfg.Tasks = []config.TaskConfig{{
+		ID: "t-echo", Name: "echo-task", Category: config.CategoryScript, Tags: []string{"core"},
+		Steps: []config.StepConfig{{ID: "s1", Type: config.StepLocalCmd, Name: "打印", Command: "echo ${HELLO}-${ENV_ID}"}},
+	}}
+	if rr := doJSONReq(t, h, http.MethodPut, "/api/env?env=prod", prodCfg, ""); rr.Code != http.StatusOK {
+		t.Fatalf("save prod env failed: %d %s", rr.Code, rr.Body.String())
+	}
+
+	rr = doJSONReq(t, h, http.MethodPost, "/api/deploy", map[string]any{"env": "prod", "taskIds": []string{"t-echo"}}, "")
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected prod deploy without prodConfirm to return 400, got %d", rr.Code)
+	}
+
+	// 2. 预检端点无需 prodConfirm 即可返回预览
+	rr = doJSONReq(t, h, http.MethodPost, "/api/deploy/preflight", map[string]any{"env": "prod", "taskIds": []string{"t-echo"}}, "")
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "echo world-prod") {
+		t.Fatalf("expected preflight preview with rendered variable, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	// 3. 带 prodConfirm 与发布备注真实执行，随后验证历史搜索与 .log 导出
+	rr = doJSONReq(t, h, http.MethodPost, "/api/deploy", map[string]any{
+		"env": "prod", "taskIds": []string{"t-echo"}, "prodConfirm": "prod", "note": "v2.4-release",
+	}, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("prod deploy with confirm failed: %d %s", rr.Code, rr.Body.String())
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && srv.isDeploying.Load() {
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	rr = doJSONReq(t, h, http.MethodGet, "/api/history?env=prod&status=success&q=v2.4-release", nil, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("history filter failed: %d", rr.Code)
+	}
+	var histResp struct {
+		History []runSummary `json:"history"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &histResp)
+	if len(histResp.History) != 1 || histResp.History[0].Note != "v2.4-release" {
+		t.Fatalf("unexpected filtered history: %+v", histResp.History)
+	}
+
+	rr = doJSONReq(t, h, http.MethodGet, "/api/history/"+histResp.History[0].ID+"/export?env=prod", nil, "")
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "v2.4-release") || !strings.Contains(rr.Body.String(), "world-prod") {
+		t.Fatalf("history export failed: code=%d body=%s", rr.Code, rr.Body.String())
+	}
+
+	// 4. 跨环境同步任务到 default，验证目标原有服务器绑定保留、任务同步成功
+	rr = doJSONReq(t, h, http.MethodPost, "/api/env/sync-tasks?env=prod", map[string]any{
+		"targetEnv": "default", "taskIds": []string{"t-echo"},
+	}, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("sync-tasks failed: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = doJSONReq(t, h, http.MethodGet, "/api/env?env=default", nil, "")
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "t-echo") {
+		t.Fatalf("expected t-echo synced to default env: %s", rr.Body.String())
+	}
+
+	// 5. 合并导入保留已有服务器与本地目录
+	defCfg := config.DefaultEnvConfig("default", "默认", config.EnvLevelTest)
+	defCfg.Servers = []config.ServerConfig{{ID: "keep-s1", Name: "保留机", Host: "10.0.0.1", Username: "root", Password: "p"}}
+	defCfg.Tasks = []config.TaskConfig{{ID: "t-echo", Name: "old", WorkDir: `D:\local-keep`, ServerIDs: []string{"keep-s1"}}}
+	_ = doJSONReq(t, h, http.MethodPut, "/api/env?env=default", defCfg, "")
+
+	impCfg := config.DefaultEnvConfig("default", "外部", config.EnvLevelTest)
+	impCfg.Tasks = []config.TaskConfig{{
+		ID: "t-echo", Name: "updated-name", WorkDir: `/other/dir`,
+		Steps: []config.StepConfig{{ID: "ns1", Type: config.StepLocalCmd, Command: "echo merged"}},
+	}}
+	rr = doJSONReq(t, h, http.MethodPost, "/api/env/import?env=default&mode=merge", impCfg, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("merge import failed: %d %s", rr.Code, rr.Body.String())
+	}
+	var mergedOut config.EnvConfig
+	_ = json.Unmarshal(rr.Body.Bytes(), &mergedOut)
+	if len(mergedOut.Servers) != 1 || mergedOut.Servers[0].ID != "keep-s1" {
+		t.Fatalf("merge import should preserve existing servers: %+v", mergedOut.Servers)
+	}
+	if mergedOut.Tasks[0].Name != "updated-name" || mergedOut.Tasks[0].WorkDir != `D:\local-keep` || len(mergedOut.Tasks[0].ServerIDs) != 1 {
+		t.Fatalf("merge import did not preserve local workDir/serverIds or update task: %+v", mergedOut.Tasks[0])
+	}
+
+	// 6. 指定不存在的 runId 重试或回滚必须返回 404，不得静默回退 currentRun
+	srv.runMu.Lock()
+	srv.currentRun = &deployer.RunRecord{ID: "run-existing", EnvID: "prod", Status: deployer.StatusFailed}
+	srv.runMu.Unlock()
+
+	rr = doJSONReq(t, h, http.MethodPost, "/api/deploy/retry", map[string]any{"env": "prod", "runId": "run-not-found"}, "")
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("expected missing runId retry to return 404, got %d: %s", rr.Code, rr.Body.String())
+	}
+	rr = doJSONReq(t, h, http.MethodPost, "/api/deploy/rollback", map[string]any{"env": "prod", "runId": "run-not-found"}, "")
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("expected missing runId rollback to return 404, got %d: %s", rr.Code, rr.Body.String())
+	}
+}

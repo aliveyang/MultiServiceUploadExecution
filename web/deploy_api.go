@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"multi-service-deploy/config"
@@ -19,11 +20,25 @@ type deployOverride struct {
 }
 
 type deployRequest struct {
-	EnvID     string                    `json:"env"`
-	PresetID  string                    `json:"presetId,omitempty"`
-	TaskIDs   []string                  `json:"taskIds,omitempty"`
-	Stages    [][]string                `json:"stages,omitempty"`
-	Overrides map[string]deployOverride `json:"overrides,omitempty"`
+	EnvID       string                    `json:"env"`
+	PresetID    string                    `json:"presetId,omitempty"`
+	TaskIDs     []string                  `json:"taskIds,omitempty"`
+	Stages      [][]string                `json:"stages,omitempty"`
+	Overrides   map[string]deployOverride `json:"overrides,omitempty"`
+	Note        string                    `json:"note,omitempty"`
+	Strategy    string                    `json:"strategy,omitempty"`
+	ProdConfirm string                    `json:"prodConfirm,omitempty"`
+}
+
+func verifyProdConfirm(cfg *config.EnvConfig, envID, confirm string) error {
+	if cfg == nil || cfg.Meta.Level != config.EnvLevelProd {
+		return nil
+	}
+	c := strings.TrimSpace(confirm)
+	if c != "" && (c == envID || c == strings.TrimSpace(cfg.Meta.Name)) {
+		return nil
+	}
+	return fmt.Errorf("生产环境安全保护：请输入环境名称 %q 或标识 %q 确认发布", cfg.Meta.Name, envID)
 }
 
 func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
@@ -53,6 +68,12 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := verifyProdConfirm(cfg, envID, req.ProdConfirm); err != nil {
+		s.configMu.RUnlock()
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	plan, err := buildRunPlanFromRequest(cfg, envID, req, s.effectiveMaxWorkers())
 	if err != nil {
 		s.configMu.RUnlock()
@@ -60,6 +81,8 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	plan.MaxPerServer = s.effectiveMaxPerServer()
+	plan.WorkspaceRoot = strings.TrimSpace(s.currentSettings().WorkspaceRoot)
+	plan.WaitCanaryContinue = s.waitCanaryContinue
 
 	err = s.startPlanAsync(plan)
 	s.configMu.RUnlock()
@@ -80,8 +103,11 @@ func (s *Server) handleDeployRetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		EnvID string `json:"env"`
-		RunID string `json:"runId"`
+		EnvID          string `json:"env"`
+		RunID          string `json:"runId"`
+		IncludeSkipped *bool  `json:"includeSkipped,omitempty"`
+		ProdConfirm    string `json:"prodConfirm,omitempty"`
+		Note           string `json:"note,omitempty"`
 	}
 	if r.Body != nil {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -102,9 +128,14 @@ func (s *Server) handleDeployRetry(w http.ResponseWriter, r *http.Request) {
 		}
 		if loaded, _, err := loadRunDetail(s.workspaceDir, envID, runID); err == nil {
 			prev = loaded
+		} else {
+			s.runMu.RLock()
+			if s.currentRun != nil && s.currentRun.EnvID == envID && s.currentRun.ID == runID {
+				prev = s.currentRun.Clone()
+			}
+			s.runMu.RUnlock()
 		}
-	}
-	if prev == nil {
+	} else {
 		s.runMu.RLock()
 		if s.currentRun != nil && s.currentRun.EnvID == envID {
 			prev = s.currentRun.Clone()
@@ -130,13 +161,28 @@ func (s *Server) handleDeployRetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	plan, err := deployer.BuildRetryPlan(cfg, prev, s.effectiveMaxWorkers())
+	if err := verifyProdConfirm(cfg, envID, req.ProdConfirm); err != nil {
+		s.configMu.RUnlock()
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	includeSkipped := req.IncludeSkipped == nil || *req.IncludeSkipped
+	plan, err := deployer.BuildRetryPlanWithOptions(cfg, prev, deployer.RetryOptions{
+		MaxWorkers:           s.effectiveMaxWorkers(),
+		IncludeSkippedStages: includeSkipped,
+	})
 	if err != nil {
 		s.configMu.RUnlock()
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	plan.MaxPerServer = s.effectiveMaxPerServer()
+	plan.WorkspaceRoot = strings.TrimSpace(s.currentSettings().WorkspaceRoot)
+	plan.WaitCanaryContinue = s.waitCanaryContinue
+	if note := strings.TrimSpace(req.Note); note != "" {
+		plan.Note = note
+	}
 
 	err = s.startPlanAsync(plan)
 	s.configMu.RUnlock()
@@ -149,6 +195,184 @@ func (s *Server) handleDeployRetry(w http.ResponseWriter, r *http.Request) {
 		"runId":  plan.RunID,
 		"env":    envID,
 	})
+}
+
+func (s *Server) handleDeployRollback(w http.ResponseWriter, r *http.Request) {
+	if s.isDeploying.Load() {
+		writeJSONError(w, http.StatusConflict, "当前已有发布任务正在执行，请等待完成或先中止")
+		return
+	}
+	var req struct {
+		EnvID       string `json:"env"`
+		RunID       string `json:"runId"`
+		ProdConfirm string `json:"prodConfirm,omitempty"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "请求格式不正确")
+			return
+		}
+	}
+	envID := strings.TrimSpace(req.EnvID)
+	if envID == "" {
+		_, envID = s.resolveEnvPath(r)
+	}
+	var prev *deployer.RunRecord
+	if runID := strings.TrimSpace(req.RunID); runID != "" {
+		if !runIDPattern.MatchString(runID) {
+			writeJSONError(w, http.StatusBadRequest, "无效的发布记录编号")
+			return
+		}
+		if loaded, _, err := loadRunDetail(s.workspaceDir, envID, runID); err == nil {
+			prev = loaded
+		} else {
+			s.runMu.RLock()
+			if s.currentRun != nil && s.currentRun.EnvID == envID && s.currentRun.ID == runID {
+				prev = s.currentRun.Clone()
+			}
+			s.runMu.RUnlock()
+		}
+	} else {
+		s.runMu.RLock()
+		if s.currentRun != nil && s.currentRun.EnvID == envID {
+			prev = s.currentRun.Clone()
+		}
+		s.runMu.RUnlock()
+	}
+	if prev == nil {
+		writeJSONError(w, http.StatusNotFound, "未找到可回滚的历史发布记录")
+		return
+	}
+
+	envPath, err := config.GetEnvPath(s.workspaceDir, envID)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.configMu.RLock()
+	cfg, err := config.LoadEnvConfig(envPath)
+	if err != nil {
+		s.configMu.RUnlock()
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := verifyProdConfirm(cfg, envID, req.ProdConfirm); err != nil {
+		s.configMu.RUnlock()
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	plan, err := deployer.BuildRollbackPlan(cfg, prev, s.effectiveMaxWorkers())
+	if err != nil {
+		s.configMu.RUnlock()
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	plan.MaxPerServer = s.effectiveMaxPerServer()
+	plan.WorkspaceRoot = strings.TrimSpace(s.currentSettings().WorkspaceRoot)
+	plan.WaitCanaryContinue = s.waitCanaryContinue
+
+	err = s.startPlanAsync(plan)
+	s.configMu.RUnlock()
+	if err != nil {
+		writeJSONError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "started",
+		"runId":  plan.RunID,
+		"env":    envID,
+	})
+}
+
+func (s *Server) handleDeployPreflight(w http.ResponseWriter, r *http.Request) {
+	var req deployRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "预检请求 JSON 解析失败: "+err.Error())
+			return
+		}
+	}
+	envID := strings.TrimSpace(req.EnvID)
+	if envID == "" {
+		_, envID = s.resolveEnvPath(r)
+	}
+	envPath, err := config.GetEnvPath(s.workspaceDir, envID)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	s.configMu.RLock()
+	cfg, err := config.LoadEnvConfig(envPath)
+	s.configMu.RUnlock()
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	plan, err := buildRunPlanFromRequest(cfg, envID, req, s.effectiveMaxWorkers())
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	plan.WorkspaceRoot = strings.TrimSpace(s.currentSettings().WorkspaceRoot)
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	report := deployer.PreflightCheck(ctx, cfg, plan)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"report": report,
+	})
+}
+
+func (s *Server) waitCanaryContinue(ctx context.Context, _ deployer.CanaryWaitingPayload) error {
+	ch := make(chan struct{})
+	s.canaryMu.Lock()
+	for s.canaryCh != nil {
+		prev := s.canaryCh
+		s.canaryMu.Unlock()
+		select {
+		case <-prev:
+		case <-ctx.Done():
+			return fmt.Errorf("金丝雀确认已取消")
+		}
+		s.canaryMu.Lock()
+	}
+	s.canaryCh = ch
+	s.canaryMu.Unlock()
+
+	defer func() {
+		s.canaryMu.Lock()
+		if s.canaryCh == ch {
+			s.canaryCh = nil
+		}
+		s.canaryMu.Unlock()
+	}()
+
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("金丝雀确认已取消")
+	}
+}
+
+func (s *Server) handleDeployCanaryContinue(w http.ResponseWriter, r *http.Request) {
+	if !s.isDeploying.Load() {
+		writeJSONError(w, http.StatusBadRequest, "当前没有正在执行的发布任务")
+		return
+	}
+	s.canaryMu.Lock()
+	ch := s.canaryCh
+	s.canaryCh = nil
+	s.canaryMu.Unlock()
+	if ch == nil {
+		writeJSONError(w, http.StatusBadRequest, "当前没有等待金丝雀确认的节点")
+		return
+	}
+	close(ch)
+	logger.System("已收到金丝雀放行指令，继续发布其余服务器")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "resumed"})
 }
 
 func (s *Server) startPlanAsync(plan *deployer.RunPlan) error {
@@ -179,6 +403,7 @@ func (s *Server) startPlanAsync(plan *deployer.RunPlan) error {
 	s.currentRun = nil
 	s.currentNodeIdx = make(map[string]int)
 	s.currentLogs = make(map[string][]deployer.StepLogPayload)
+	s.currentTruncated = make(map[string]bool)
 	s.runMu.Unlock()
 
 	plan.OnEvent = func(ev deployer.RunEvent) {
@@ -188,6 +413,7 @@ func (s *Server) startPlanAsync(plan *deployer.RunPlan) error {
 	}
 
 	go func() {
+		var finalSnap *deployer.RunRecord
 		defer func() {
 			if r := recover(); r != nil {
 				logger.Error("发布任务发生异常崩溃: %v", r)
@@ -203,6 +429,7 @@ func (s *Server) startPlanAsync(plan *deployer.RunPlan) error {
 				}
 				s.runMu.Unlock()
 				if snap != nil {
+					finalSnap = snap
 					s.hub.BroadcastEvent(deployer.EventRunFinished, snap)
 				}
 			}
@@ -212,9 +439,13 @@ func (s *Server) startPlanAsync(plan *deployer.RunPlan) error {
 			cancel()
 			s.history.end(collector)
 			s.isDeploying.Store(false)
+			if s.OnRunFinished != nil && finalSnap != nil {
+				go s.OnRunFinished(finalSnap)
+			}
 		}()
 
-		_, err := deployer.ExecutePlan(runCtx, plan)
+		snap, err := deployer.ExecutePlan(runCtx, plan)
+		finalSnap = snap
 		if err != nil {
 			logger.Error("发布调度失败: %v", err)
 		}
@@ -265,6 +496,9 @@ func (s *Server) recordRunEvent(ev deployer.RunEvent) {
 						node.Steps[j].Status = p.Status
 						node.Steps[j].DurationMs = p.DurationMs
 						node.Steps[j].Error = p.Error
+						if len(p.Backups) > 0 {
+							node.Steps[j].Backups = append([]deployer.BackupRecord(nil), p.Backups...)
+						}
 						if p.Status == deployer.StatusFailed || p.Status == deployer.StatusCanceled {
 							for k := j + 1; k < len(node.Steps); k++ {
 								if node.Steps[k].Status == deployer.StatusPending {
@@ -294,8 +528,21 @@ func (s *Server) recordRunEvent(ev deployer.RunEvent) {
 				}
 			}
 		}
+	case deployer.EventCanaryWaiting:
+		if p, ok := ev.Payload.(deployer.CanaryWaitingPayload); ok && s.currentRun != nil {
+			s.currentRun.CanaryPaused = true
+			s.currentRun.CanaryMessage = p.Message
+		}
+	case deployer.EventCanaryResumed:
+		if s.currentRun != nil {
+			s.currentRun.CanaryPaused = false
+			s.currentRun.CanaryMessage = ""
+		}
 	case deployer.EventStepLog:
 		if p, ok := ev.Payload.(deployer.StepLogPayload); ok {
+			if len(s.currentLogs[p.NodeKey]) >= maxStepLogsPerNode {
+				s.currentTruncated[p.NodeKey] = true
+			}
 			s.currentLogs[p.NodeKey] = appendCappedLogs(s.currentLogs[p.NodeKey], p, maxStepLogsPerNode)
 		}
 	}
@@ -323,12 +570,19 @@ func (s *Server) handleDeployCurrent(w http.ResponseWriter, r *http.Request) {
 	for k, v := range s.currentLogs {
 		logsSnap[k] = append([]deployer.StepLogPayload(nil), v...)
 	}
+	truncSnap := make(map[string]bool, len(s.currentTruncated))
+	for k, v := range s.currentTruncated {
+		if v {
+			truncSnap[k] = true
+		}
+	}
 	s.runMu.RUnlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"running": s.isDeploying.Load(),
-		"run":     runSnap,
-		"logs":    logsSnap,
+		"running":        s.isDeploying.Load(),
+		"run":            runSnap,
+		"logs":           logsSnap,
+		"truncatedNodes": truncSnap,
 	})
 }
 
@@ -350,22 +604,62 @@ func (s *Server) handleTestServer(w http.ResponseWriter, r *http.Request) {
 		srv.ConnectTimeout = 10
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(srv.ConnectTimeout+3)*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(srv.ConnectTimeout+6)*time.Second)
 	defer cancel()
 
-	lat, fp, err := deployer.TestSSHConnectivity(ctx, srv, nil)
-	if err != nil {
+	res := deployer.InspectServer(ctx, srv)
+	if !res.OK {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":    false,
-			"error": err.Error(),
+			"error": res.Error,
 		})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,
-		"latencyMs":   lat,
-		"fingerprint": fp,
+		"latencyMs":   res.LatencyMs,
+		"fingerprint": res.Fingerprint,
+		"osInfo":      res.OSInfo,
+		"diskUsage":   res.DiskUsage,
+		"diskAvail":   res.DiskAvail,
 	})
+}
+
+func (s *Server) handleTestAllServers(w http.ResponseWriter, r *http.Request) {
+	envPath, _ := s.resolveEnvPath(r)
+	s.configMu.RLock()
+	cfg, err := config.LoadEnvConfig(envPath)
+	s.configMu.RUnlock()
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	results := make([]deployer.ServerInspectResult, len(cfg.Servers))
+	sem := make(chan struct{}, s.effectiveMaxWorkers())
+	var wg sync.WaitGroup
+	for i, srv := range cfg.Servers {
+		wg.Add(1)
+		go func(idx int, sc config.ServerConfig) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-r.Context().Done():
+				results[idx] = deployer.ServerInspectResult{ServerID: sc.ID, ServerName: sc.Name, Host: sc.Host, Error: "探测被取消"}
+				return
+			}
+			timeout := sc.ConnectTimeout
+			if timeout <= 0 {
+				timeout = 10
+			}
+			cCtx, cancel := context.WithTimeout(r.Context(), time.Duration(timeout+6)*time.Second)
+			results[idx] = deployer.InspectServer(cCtx, sc)
+			cancel()
+		}(i, srv)
+	}
+	wg.Wait()
+	writeJSON(w, http.StatusOK, map[string]any{"results": results})
 }
 
 func (s *Server) effectiveMaxWorkers() int {
@@ -382,6 +676,10 @@ func (s *Server) effectiveMaxPerServer() int {
 }
 
 func buildRunPlanFromRequest(cfg *config.EnvConfig, envID string, req deployRequest, maxWorkers int) (*deployer.RunPlan, error) {
+	strategyNorm, ok := config.NormalizeDeployStrategy(req.Strategy)
+	if !ok {
+		return nil, fmt.Errorf("不支持的发布策略 %q（可选: parallel | rolling | canary）", req.Strategy)
+	}
 	var rawStages [][]string
 	switch {
 	case len(req.Stages) > 0:
@@ -490,6 +788,11 @@ func buildRunPlanFromRequest(cfg *config.EnvConfig, envID string, req deployRequ
 		RunID:      deployer.NewRunID(),
 		EnvID:      envID,
 		EnvName:    cfg.Meta.Name,
+		EnvLevel:   cfg.Meta.Level,
+		EnvVars:    cfg.Variables,
+		Note:       strings.TrimSpace(req.Note),
+		Trigger:    "web",
+		Strategy:   strategyNorm,
 		Stages:     stages,
 		MaxWorkers: maxWorkers,
 		Overrides:  overridesCopy,

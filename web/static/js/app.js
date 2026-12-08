@@ -158,6 +158,11 @@ async function switchEnv(id) {
     state.config = res.config;
     state.selectedTaskIds = [];
     state.activePresetId = '';
+    state.taskQuery = '';
+    state.taskCategoryFilter = '';
+    state.taskTagFilter = '';
+    state.historyStatusFilter = '';
+    state.historyQuery = '';
     const envsRes = await API.envs();
     state.envs = (envsRes && envsRes.envs) || [];
     if (currentPage === 'history') {
@@ -202,6 +207,7 @@ async function bootstrap() {
     if (curRes && curRes.run) {
       state.run = curRes.run;
       state.runLogs = curRes.logs || {};
+      state.runTruncated = curRes.truncatedNodes || {};
       if (typeof assignInitialLogSeqs === 'function') assignInitialLogSeqs(state.runLogs);
     }
 

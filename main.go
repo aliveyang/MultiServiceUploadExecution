@@ -10,13 +10,14 @@ import (
 	"syscall"
 
 	"multi-service-deploy/config"
+	"multi-service-deploy/deployer"
 	"multi-service-deploy/logger"
 	"multi-service-deploy/tray"
 	"multi-service-deploy/web"
 )
 
 // Version 当前版本
-var Version = "2.1.0"
+var Version = "2.4.0"
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -35,6 +36,9 @@ func main() {
 			return
 		case "web":
 			os.Exit(startWeb(ctx, args[1:]))
+		case "run":
+			tray.AttachParentConsoleForCLI()
+			os.Exit(runCLI(ctx, args[1:]))
 		}
 	}
 
@@ -47,12 +51,20 @@ func printUsage() {
 	fmt.Println("用法:")
 	fmt.Println("  deploy               双击或直接运行：在系统托盘后台启动并打开控制台 (默认 127.0.0.1:8080)")
 	fmt.Println("  deploy web [options] 启动 Web 发布控制台")
+	fmt.Println("  deploy run [options] 无头 CLI 模式直接执行发布或发布前预检")
 	fmt.Println("  deploy version       查看版本信息")
 	fmt.Println("\n常用参数:")
 	fmt.Println("  -e <env>     指定初始环境标识（默认使用当前活动环境或 default）")
 	fmt.Println("  -addr <addr> Web 监听地址（默认 127.0.0.1:8080）")
 	fmt.Println("  -d <dir>     工作空间目录（默认 workspaces）")
 	fmt.Println("  -no-tray     禁用系统托盘模式，仅在前台控制台运行")
+	fmt.Println("\nCLI 发布参数 (deploy run):")
+	fmt.Println("  -p <preset>  按常用组合 ID 执行多波次发布")
+	fmt.Println("  -t <t1,t2>   按逗号分隔的任务 ID 列表执行")
+	fmt.Println("  -strategy    覆盖多机发布策略 (parallel | rolling | canary)")
+	fmt.Println("  -note        附加发布备注说明")
+	fmt.Println("  -preflight   仅执行发布前预检并输出报告，不实际发布")
+	fmt.Println("  -yes         生产环境发布确认标志")
 }
 
 func startWeb(ctx context.Context, args []string) int {
@@ -110,6 +122,25 @@ func startWeb(ctx context.Context, args []string) int {
 	}
 
 	tray.HideStandaloneConsole()
+
+	srv.OnRunFinished = func(rec *deployer.RunRecord) {
+		if rec == nil {
+			return
+		}
+		if st, err := config.LoadSettings(wsDir); err == nil && st != nil && !st.EffectiveDesktopNotify() {
+			return
+		}
+		title := fmt.Sprintf("EasyDeploy · %s", rec.EnvName)
+		isErr := rec.Status != deployer.StatusSuccess
+		msg := fmt.Sprintf("批次 #%s 完成：成功 %d / %d（耗时 %.1fs）",
+			rec.ID, rec.SuccessNodes, rec.TotalNodes, float64(rec.DurationMs)/1000.0)
+		if rec.Status == deployer.StatusFailed {
+			msg = fmt.Sprintf("批次 #%s 存在失败节点：成功 %d / 失败 %d", rec.ID, rec.SuccessNodes, rec.FailedNodes)
+		} else if rec.Status == deployer.StatusCanceled {
+			msg = fmt.Sprintf("批次 #%s 已中止", rec.ID)
+		}
+		tray.Notify(title, msg, isErr)
+	}
 
 	runCtx, runCancel := context.WithCancel(ctx)
 	defer runCancel()

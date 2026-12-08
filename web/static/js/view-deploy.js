@@ -24,16 +24,61 @@ function openDeployConfirmDrawer(opts) {
 
   // 临时微调状态（不影响原始任务配置）
   const overrides = {};
+  const taskWave = {};
+  const canCustomWave = !(opts && opts.preset) && targetTasks.length > 1;
   targetTasks.forEach(t => {
     overrides[t.id] = {
       serverIds: (t.serverIds || []).slice(),
       skipStepIds: []
     };
+    taskWave[t.id] = 1;
   });
 
-  const prodWarn = envObj.level === 'prod'
-    ? `<div class="prod-alert">注意：你正在向【生产环境】发布，请再次核对目标服务器与命令后再点击开始发布。</div>`
+  const isProd = envObj.level === 'prod';
+  const prodWarn = isProd
+    ? `<div class="prod-alert">
+         <div>注意：你正在向【生产环境】发布，请核对目标服务器与命令。</div>
+         <div style="margin-top:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+           <span style="font-size:12px">确认口令：请输入 <code class="mono">${esc(envObj.name)}</code> 或 <code class="mono">${esc(envObj.id)}</code></span>
+           <input class="input mono" id="cfProdConfirmInput" style="height:28px;width:190px;background:var(--surface)" placeholder="输入环境名确认">
+         </div>
+       </div>`
     : '';
+
+  const buildStagesPayload = () => {
+    if (!canCustomWave) return stages;
+    const buckets = new Map();
+    targetTasks.forEach(t => {
+      const w = taskWave[t.id] || 1;
+      if (!buckets.has(w)) buckets.set(w, []);
+      buckets.get(w).push(t.id);
+    });
+    return [...buckets.keys()].sort((a, b) => a - b).map(k => buckets.get(k));
+  };
+
+  const metaBox = `
+    <div class="card" style="padding:12px 14px;display:flex;flex-direction:column;gap:10px">
+      <div class="grid-2">
+        <div class="field">
+          <label>发布备注 / 版本说明（可选，归档至历史记录）</label>
+          <input class="input" id="cfNote" placeholder="例如 v2.4.0 订单导出性能优化">
+        </div>
+        <div class="field">
+          <label>本次多机策略</label>
+          <select class="select" id="cfStrategy">
+            <option value="">按各任务自身配置</option>
+            <option value="parallel">全部并行发布</option>
+            <option value="rolling">逐台滚动（前一台失败即熔断）</option>
+            <option value="canary">金丝雀（先发第 1 台，人工确认后继续）</option>
+          </select>
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <span class="field-hint">发布前建议先运行预检，验证 SSH 连通、磁盘余量与变量渲染结果</span>
+        <button type="button" class="btn btn-sm" id="cfPreflightBtn">运行发布前预检</button>
+      </div>
+      <div id="cfPreflightArea" hidden></div>
+    </div>`;
 
   const taskBlocks = targetTasks.map(t => {
     const srvChips = (t.serverIds || []).map(sid => {
@@ -51,11 +96,22 @@ function openDeployConfirmDrawer(opts) {
         <input type="checkbox" class="cf-step-chk" data-tid="${esc(t.id)}" value="${esc(st.id)}" checked>
       </label>`).join('');
 
+    const waveSelect = canCustomWave
+      ? `<select class="select cf-wave-sel" data-tid="${esc(t.id)}" style="height:26px;width:96px;font-size:12px">
+           <option value="1" selected>第 1 批</option>
+           <option value="2">第 2 批</option>
+           <option value="3">第 3 批</option>
+         </select>`
+      : '';
+
     return `
       <div class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px">
-        <div style="display:flex;align-items:center;justify-content:space-between">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
           <strong>${esc(t.name)}</strong>
-          <span class="field-hint">${esc(CATEGORY_LABEL[t.category] || '任务')}</span>
+          <div style="display:flex;align-items:center;gap:8px">
+            ${waveSelect}
+            <span class="field-hint">${esc(CATEGORY_LABEL[t.category] || '任务')}</span>
+          </div>
         </div>
         <div class="field">
           <label>本次发布服务器（点击可临时取消）</label>
@@ -72,13 +128,26 @@ function openDeployConfirmDrawer(opts) {
 
   openDrawer(
     `确认发布到：${envObj.name}`,
-    `共 ${targetTasks.length} 个任务 · 支持本次临时跳过打包或取消单台服务器`,
-    `${prodWarn}${taskBlocks}`,
+    `共 ${targetTasks.length} 个任务 · 支持本次临时调整波次、跳过步骤与发布前预检`,
+    `${prodWarn}${metaBox}${taskBlocks}`,
     `<button class="btn" id="cfCancelBtn">取消</button>
-     <button class="btn ${envObj.level === 'prod' ? 'btn-danger' : 'btn-primary'}" id="cfStartBtn">${IC.play} 开始发布</button>`
+     <button class="btn ${isProd ? 'btn-danger' : 'btn-primary'}" id="cfStartBtn" ${isProd ? 'disabled' : ''}>${IC.play} 开始发布</button>`
   );
 
   const body = document.getElementById('drawerBody');
+  const startBtn = document.getElementById('cfStartBtn');
+  if (isProd) {
+    const confirmInp = document.getElementById('cfProdConfirmInput');
+    if (confirmInp) {
+      confirmInp.oninput = () => {
+        const val = confirmInp.value.trim();
+        startBtn.disabled = !(val === envObj.id || val === envObj.name);
+      };
+    }
+  }
+  body.querySelectorAll('.cf-wave-sel').forEach(sel => {
+    sel.onchange = () => { taskWave[sel.dataset.tid] = parseInt(sel.value, 10) || 1; };
+  });
   body.querySelectorAll('.cf-srv-chk').forEach(chk => {
     chk.onchange = () => {
       const tid = chk.dataset.tid;
@@ -93,10 +162,58 @@ function openDeployConfirmDrawer(opts) {
     };
   });
 
+  const pfBtn = document.getElementById('cfPreflightBtn');
+  if (pfBtn) {
+    pfBtn.onclick = async () => {
+      await flushAutoSave();
+      const area = document.getElementById('cfPreflightArea');
+      pfBtn.disabled = true;
+      pfBtn.textContent = '正在预检…';
+      area.hidden = false;
+      area.innerHTML = `<div class="field-hint">正在检测本地产物、服务器 SSH 连通性与目标目录权限…</div>`;
+      try {
+        const res = await API.preflightDeploy({
+          env: state.activeEnv,
+          stages: buildStagesPayload(),
+          overrides,
+          strategy: document.getElementById('cfStrategy').value
+        });
+        const rpt = res && res.report;
+        if (!rpt) return;
+        const statusCls = st => st === 'error' ? 'badge-danger' : st === 'warn' ? 'badge-warn' : 'badge-ok';
+        const statusTxt = st => st === 'error' ? '阻断' : st === 'warn' ? '提示' : '通过';
+        const itemsHTML = (rpt.items || []).map(it => `
+          <div class="preflight-item">
+            <span class="badge ${statusCls(it.status)}">${statusTxt(it.status)}</span>
+            <div>
+              <strong>${esc(it.target)}</strong>：${esc(it.message)}
+              ${it.detail ? `<div class="field-hint mono">${esc(it.detail)}</div>` : ''}
+            </div>
+          </div>`).join('');
+        const previewsHTML = (rpt.previews || []).length
+          ? `<details class="step-adv">
+               <summary>查看变量展开后的真实指令预览（${rpt.previews.length} 步）</summary>
+               <div style="margin-top:6px;display:flex;flex-direction:column;gap:4px">
+                 ${rpt.previews.map(pv => `<div class="field-hint mono" style="font-size:11.5px">[${esc(pv.taskName)}@${esc(pv.serverName)}] ${esc(pv.stepName)}: ${esc(pv.summary)}</div>`).join('')}
+               </div>
+             </details>`
+          : '';
+        area.innerHTML = `<div class="preflight-box">${itemsHTML}${previewsHTML}</div>`;
+      } catch (e) {
+        area.innerHTML = `<div class="prod-alert">预检失败：${esc(e.message)}</div>`;
+      } finally {
+        pfBtn.disabled = false;
+        pfBtn.textContent = '重新预检';
+      }
+    };
+  }
+
   document.getElementById('cfCancelBtn').onclick = closeDrawer;
-  document.getElementById('cfStartBtn').onclick = async () => {
+  startBtn.onclick = async () => {
     await flushAutoSave();
-    const startBtn = document.getElementById('cfStartBtn');
+    if ('Notification' in window && Notification.permission === 'default' && (!state.settings || state.settings.desktopNotify !== false)) {
+      try { Notification.requestPermission(); } catch (_) {}
+    }
     startBtn.disabled = true;
     try {
       ensureSSE();
@@ -104,13 +221,18 @@ function openDeployConfirmDrawer(opts) {
       state.run = null;
       state.runLogs = {};
       state.runProgress = {};
+      state.runTruncated = {};
       state.selectedNodeKey = '__all__';
       state.selectedStepId = '';
       resetExecRenderState();
+      const confirmEl = document.getElementById('cfProdConfirmInput');
       await API.deploy({
         env: state.activeEnv,
-        stages,
-        overrides
+        stages: buildStagesPayload(),
+        overrides,
+        note: (document.getElementById('cfNote').value || '').trim(),
+        strategy: document.getElementById('cfStrategy').value,
+        prodConfirm: confirmEl ? confirmEl.value.trim() : ''
       });
       closeDrawer();
       navigate('execution');
@@ -170,13 +292,58 @@ function formatLogLineDOM(l) {
   return row;
 }
 
+function hasRunBackups(run) {
+  if (!run || !Array.isArray(run.nodes)) return false;
+  return run.nodes.some(n => (n.steps || []).some(st => Array.isArray(st.backups) && st.backups.length > 0));
+}
+
+function isViewingTruncatedLogs() {
+  const tr = state.runTruncated || {};
+  if (state.selectedNodeKey === '__all__') {
+    return Object.keys(tr).some(k => tr[k]);
+  }
+  return Boolean(tr[state.selectedNodeKey]);
+}
+
+async function promptProdConfirmIfNeeded(envId, actionLabel) {
+  const envObj = (state.envs || []).find(e => e.id === envId);
+  if (!envObj || envObj.level !== 'prod') return '';
+  return new Promise(resolve => {
+    let settled = false;
+    const done = val => {
+      if (settled) return;
+      settled = true;
+      closeModal();
+      resolve(val);
+    };
+    openModal(
+      `生产环境安全确认：${actionLabel}`,
+      `<div class="prod-alert">当前环境为【生产环境 (${esc(envObj.name)})】，请输入环境名称或标识 <code class="mono">${esc(envObj.id)}</code> 后继续。</div>
+       <div class="field"><label>确认口令</label><input class="input mono" id="pmConfirmInp" placeholder="${esc(envObj.name)} 或 ${esc(envObj.id)}"></div>`,
+      `<button class="btn" id="pmCancel">取消</button>
+       <button class="btn btn-danger" id="pmOk" disabled>确认${esc(actionLabel)}</button>`
+    );
+    const inp = document.getElementById('pmConfirmInp');
+    const okBtn = document.getElementById('pmOk');
+    inp.oninput = () => {
+      const v = inp.value.trim();
+      okBtn.disabled = !(v === envObj.id || v === envObj.name);
+    };
+    document.getElementById('modalBackdrop').onclick = () => done(null);
+    document.getElementById('modalCloseBtn').onclick = () => done(null);
+    document.getElementById('pmCancel').onclick = () => done(null);
+    okBtn.onclick = () => done(inp.value.trim());
+  });
+}
+
 function computeExecMetrics(run) {
   const nodes = run.nodes || [];
   const running = run.status === 'running';
   const retryableCount = nodes.filter(n => n.status === 'failed' || n.status === 'canceled').length;
+  const skippedCount = nodes.filter(n => n.status === 'skipped').length;
   const doneCount = nodes.filter(n => ['ok', 'failed', 'canceled', 'skipped'].includes(n.status)).length;
   const pct = run.totalNodes > 0 ? Math.min(100, Math.round((doneCount / run.totalNodes) * 100)) : 0;
-  return { nodes, running, retryableCount, doneCount, pct };
+  return { nodes, running, retryableCount, skippedCount, doneCount, pct };
 }
 
 function renderStatusBadgeHTML(status) {
@@ -187,17 +354,29 @@ function renderStatusBadgeHTML(status) {
 }
 
 function renderExecSummarySub(run, doneCount) {
-  return `环境：${run.envName || run.envId} · 已完成 ${doneCount}/${run.totalNodes} 个节点（成功 ${run.successNodes} / 失败 ${run.failedNodes}）${run.durationMs ? ' · 总耗时 ' + fmtMs(run.durationMs) : ''}`;
+  const parts = [`环境：${run.envName || run.envId}`];
+  if (run.note) parts.push(`备注：${run.note}`);
+  if (run.rollbackOf) parts.push(`回滚自 #${run.rollbackOf}`);
+  parts.push(`已完成 ${doneCount}/${run.totalNodes} 个节点（成功 ${run.successNodes} / 失败 ${run.failedNodes}）`);
+  if (run.durationMs) parts.push(`总耗时 ${fmtMs(run.durationMs)}`);
+  return parts.join(' · ');
 }
 
-function renderExecActionsHTML(running, retryableCount) {
-  const retryBtn = (!running && retryableCount > 0)
-    ? `<button class="btn btn-danger" id="execRetryFailedBtn">仅重试失败/中止节点（${retryableCount}）</button>`
+function renderExecActionsHTML(run, running, retryableCount, skippedCount) {
+  const resumeTotal = retryableCount + skippedCount;
+  const retryResumeBtn = (!running && retryableCount > 0)
+    ? `<button class="btn btn-danger" id="execRetryFailedBtn">${skippedCount > 0 ? `断点续跑（${resumeTotal}）` : `仅重试失败/中止节点（${retryableCount}）`}</button>`
+    : '';
+  const retryOnlyBtn = (!running && retryableCount > 0 && skippedCount > 0)
+    ? `<button class="btn" id="execRetryOnlyBtn">仅重跑失败（${retryableCount}）</button>`
+    : '';
+  const rollbackBtn = (!running && hasRunBackups(run))
+    ? `<button class="btn btn-warn" id="execRollbackBtn">回滚此批次</button>`
     : '';
   const cancelBtn = running
     ? `<button class="btn btn-danger" id="execCancelBtn">中止发布</button>`
     : `<button class="btn" id="execBackBtn">返回发布台</button>`;
-  return retryBtn + cancelBtn;
+  return rollbackBtn + retryResumeBtn + retryOnlyBtn + cancelBtn;
 }
 
 function bindExecActionButtons(run) {
@@ -207,17 +386,57 @@ function bindExecActionButtons(run) {
   if (canBtn) canBtn.onclick = async () => {
     try { await API.cancelDeploy(); toast('已发送中止指令'); } catch (e) { toast(e.message, 'err'); }
   };
-  const retryEl = document.getElementById('execRetryFailedBtn');
-  if (retryEl) retryEl.onclick = async () => {
+
+  const triggerRetry = async includeSkipped => {
+    const envId = run.envId || state.activeEnv;
+    const prodConfirm = await promptProdConfirmIfNeeded(envId, '重试发布');
+    if (prodConfirm === null) return;
     try {
       ensureSSE();
       state.viewingHistory = false;
-      state.run = null; state.runLogs = {}; state.runProgress = {};
+      state.run = null; state.runLogs = {}; state.runProgress = {}; state.runTruncated = {};
       state.selectedNodeKey = '__all__'; state.selectedStepId = '';
       resetExecRenderState();
-      await API.retryDeploy({ env: run.envId || state.activeEnv, runId: run.id });
+      await API.retryDeploy({ env: envId, runId: run.id, includeSkipped, prodConfirm });
       renderCurrentView();
     } catch (e) { toast('重试失败：' + e.message, 'err'); }
+  };
+
+  const retryEl = document.getElementById('execRetryFailedBtn');
+  if (retryEl) retryEl.onclick = () => triggerRetry(true);
+  const retryOnlyEl = document.getElementById('execRetryOnlyBtn');
+  if (retryOnlyEl) retryOnlyEl.onclick = () => triggerRetry(false);
+
+  const rbBtn = document.getElementById('execRollbackBtn');
+  if (rbBtn) rbBtn.onclick = async () => {
+    const envId = run.envId || state.activeEnv;
+    let prodConfirm = await promptProdConfirmIfNeeded(envId, '回滚版本');
+    if (prodConfirm === null) return;
+    if (!prodConfirm) {
+      const ok = await confirmDialog('回滚确认', `确定将批次 #${run.id} 的远端备份恢复回原位并重新执行重启/探活步骤吗？`, '确认回滚', true);
+      if (!ok) return;
+    }
+    try {
+      ensureSSE();
+      state.viewingHistory = false;
+      state.run = null; state.runLogs = {}; state.runProgress = {}; state.runTruncated = {};
+      state.selectedNodeKey = '__all__'; state.selectedStepId = '';
+      resetExecRenderState();
+      await API.rollbackDeploy({ env: envId, runId: run.id, prodConfirm });
+      renderCurrentView();
+    } catch (e) { toast('回滚失败：' + e.message, 'err'); }
+  };
+
+  const canaryBtn = document.getElementById('execCanaryContinueBtn');
+  if (canaryBtn) canaryBtn.onclick = async () => {
+    canaryBtn.disabled = true;
+    try {
+      await API.canaryContinue();
+      toast('已放行金丝雀，继续发布其余服务器', 'ok');
+    } catch (e) {
+      canaryBtn.disabled = false;
+      toast(e.message, 'err');
+    }
   };
 }
 
@@ -248,9 +467,9 @@ function renderExecutionView(root) {
   renderedLogSeq = 0;
   execAutoScroll = true;
 
-  const { nodes, running, retryableCount, doneCount, pct } = computeExecMetrics(run);
+  const { nodes, running, retryableCount, skippedCount, doneCount, pct } = computeExecMetrics(run);
   const fillCls = run.status === 'success' ? ' is-ok' : (run.status === 'failed' || run.status === 'canceled') ? ' is-fail' : '';
-  lastExecBtnSig = `${running}:${retryableCount}`;
+  lastExecBtnSig = `${running}:${retryableCount}:${skippedCount}:${hasRunBackups(run)}`;
 
   const treeHTML = `
     <div class="tree-node${state.selectedNodeKey === '__all__' ? ' is-selected' : ''}" data-pick-node="__all__" style="cursor:pointer">
@@ -262,6 +481,7 @@ function renderExecutionView(root) {
     ${nodes.map(n => renderTreeNode(n)).join('')}`;
 
   const termTitle = describeLogScope(run);
+  const canaryDisplay = run.canaryPaused ? '' : 'hidden';
 
   root.innerHTML = `
     <div class="page page-wide">
@@ -274,7 +494,15 @@ function renderExecutionView(root) {
           <div class="page-sub num" id="execSummarySub">${esc(renderExecSummarySub(run, doneCount))}</div>
           <div class="exec-summary-bar"><div class="exec-summary-fill${fillCls}" id="execSummaryFill" style="width:${pct}%"></div></div>
         </div>
-        <div class="page-actions" id="execActionBar">${renderExecActionsHTML(running, retryableCount)}</div>
+        <div class="page-actions" id="execActionBar">${renderExecActionsHTML(run, running, retryableCount, skippedCount)}</div>
+      </div>
+
+      <div class="canary-banner" id="execCanaryBanner" ${canaryDisplay}>
+        <div>
+          <strong style="font-size:13.5px">金丝雀发布已暂停，等待人工验证放行</strong>
+          <div class="field-hint" id="execCanaryMsg">${esc(run.canaryMessage || '')}</div>
+        </div>
+        <button class="btn btn-primary btn-sm" id="execCanaryContinueBtn">验证通过，继续发布其余节点</button>
       </div>
 
       <div class="exec-layout">
@@ -287,9 +515,11 @@ function renderExecutionView(root) {
               <button type="button" class="term-filter-btn${state.logFilter === 'error' ? ' is-active' : ''}" data-log-filter="error">仅错误</button>
               <input class="term-search" id="execLogSearch" placeholder="过滤日志关键词…" value="${esc(state.logQuery || '')}">
               <span class="mono" id="execConnStatus" style="color:${state.esConnected ? '#4ade80' : '#94a3b8'}">${state.esConnected ? '实时连接中' : '已断开'}</span>
+              <a class="btn btn-sm" id="execExportLogBtn" href="${esc(API.historyExportUrl(run.id, run.envId || state.activeEnv))}" ${running ? 'hidden' : ''} style="height:26px;background:rgba(255,255,255,0.08);border-color:var(--term-border);color:#fff;text-decoration:none">下载 .log</a>
               <button class="btn btn-sm" id="copyLogBtn" style="height:26px;background:rgba(255,255,255,0.08);border-color:var(--term-border);color:#fff">复制</button>
             </div>
           </div>
+          <div class="term-trunc-bar" id="execTruncBar" ${isViewingTruncatedLogs() ? '' : 'hidden'}>提示：部分节点日志超过 2000 行内存/归档上限，已保留最新尾部日志。</div>
           <div class="term-bd" id="execTermBody"></div>
           <button type="button" class="term-scroll-btn" id="execScrollBottomBtn" hidden>↓ 回到底部</button>
         </div>
@@ -405,7 +635,7 @@ function renderTermLogsFull() {
 }
 
 function patchExecutionLive(run) {
-  const { nodes, running, retryableCount, doneCount, pct } = computeExecMetrics(run);
+  const { nodes, running, retryableCount, skippedCount, doneCount, pct } = computeExecMetrics(run);
 
   const badgeEl = document.getElementById('execStatusBadge');
   if (badgeEl) badgeEl.innerHTML = renderStatusBadgeHTML(run.status);
@@ -419,12 +649,30 @@ function patchExecutionLive(run) {
     fillEl.className = 'exec-summary-fill' + (run.status === 'success' ? ' is-ok' : (run.status === 'failed' || run.status === 'canceled') ? ' is-fail' : '');
   }
 
-  const sig = `${running}:${retryableCount}`;
+  const canaryBanner = document.getElementById('execCanaryBanner');
+  if (canaryBanner) {
+    canaryBanner.hidden = !run.canaryPaused;
+    const msgEl = document.getElementById('execCanaryMsg');
+    if (msgEl) msgEl.textContent = run.canaryMessage || '';
+    const cBtn = document.getElementById('execCanaryContinueBtn');
+    if (cBtn && run.canaryPaused) cBtn.disabled = false;
+  }
+
+  const truncBar = document.getElementById('execTruncBar');
+  if (truncBar) truncBar.hidden = !isViewingTruncatedLogs();
+
+  const expBtn = document.getElementById('execExportLogBtn');
+  if (expBtn) {
+    expBtn.hidden = running;
+    expBtn.href = API.historyExportUrl(run.id, run.envId || state.activeEnv);
+  }
+
+  const sig = `${running}:${retryableCount}:${skippedCount}:${hasRunBackups(run)}`;
   if (sig !== lastExecBtnSig) {
     lastExecBtnSig = sig;
     const bar = document.getElementById('execActionBar');
     if (bar) {
-      bar.innerHTML = renderExecActionsHTML(running, retryableCount);
+      bar.innerHTML = renderExecActionsHTML(run, running, retryableCount, skippedCount);
       bindExecActionButtons(run);
     }
   }
@@ -653,6 +901,7 @@ function ensureSSE() {
         if (cur && cur.run && !state.viewingHistory) {
           state.run = cur.run;
           state.runLogs = cur.logs || {};
+          state.runTruncated = cur.truncatedNodes || {};
           assignInitialLogSeqs(state.runLogs);
           resetExecRenderState();
         }
@@ -669,6 +918,7 @@ function ensureSSE() {
     state.run = rec;
     state.runLogs = {};
     state.runProgress = {};
+    state.runTruncated = {};
     resetExecRenderState();
     if (typeof renderShell === 'function') renderShell();
     queueExecRender();
@@ -705,8 +955,11 @@ function ensureSSE() {
     if (!p || state.viewingHistory) return;
     p._seq = ++nextLogSeq;
     const list = state.runLogs[p.nodeKey] || (state.runLogs[p.nodeKey] = []);
+    if (list.length >= 2000) {
+      state.runTruncated[p.nodeKey] = true;
+      list.shift();
+    }
     list.push(p);
-    if (list.length > 2000) list.shift();
     queueExecRender();
   });
 
@@ -721,6 +974,9 @@ function ensureSSE() {
         steps[idx].status = p.status;
         steps[idx].durationMs = p.durationMs;
         steps[idx].error = p.error;
+        if (Array.isArray(p.backups) && p.backups.length) {
+          steps[idx].backups = p.backups;
+        }
         if (p.status === 'failed' || p.status === 'canceled') {
           for (let k = idx + 1; k < steps.length; k++) {
             if (steps[k].status === 'pending') steps[k].status = 'skipped';
@@ -728,6 +984,21 @@ function ensureSSE() {
         }
       }
     }
+    queueExecRender();
+  });
+
+  es.addEventListener('canary_waiting', ev => {
+    const p = safeJSON(ev.data);
+    if (!p || !state.run || state.viewingHistory) return;
+    state.run.canaryPaused = true;
+    state.run.canaryMessage = p.message || '等待人工确认后继续发布其余节点';
+    queueExecRender();
+  });
+
+  es.addEventListener('canary_resumed', () => {
+    if (!state.run || state.viewingHistory) return;
+    state.run.canaryPaused = false;
+    state.run.canaryMessage = '';
     queueExecRender();
   });
 
@@ -751,7 +1022,15 @@ function ensureSSE() {
     if (!rec || state.viewingHistory) return;
     state.run = rec;
     if (typeof renderShell === 'function') renderShell();
-    toast(rec.status === 'success' ? '发布全部成功完成' : rec.status === 'canceled' ? '发布已中止' : '发布结束，存在失败节点', rec.status === 'success' ? 'ok' : 'err');
+    const msg = rec.status === 'success' ? '发布全部成功完成' : rec.status === 'canceled' ? '发布已中止' : '发布结束，存在失败节点';
+    toast(msg, rec.status === 'success' ? 'ok' : 'err');
+    if (document.hidden && 'Notification' in window && Notification.permission === 'granted' && (!state.settings || state.settings.desktopNotify !== false)) {
+      try {
+        new Notification(`EasyDeploy · ${rec.envName || rec.envId}`, {
+          body: `${msg}（成功 ${rec.successNodes}/${rec.totalNodes}）`
+        });
+      } catch (_) {}
+    }
     queueExecRender();
   });
 }

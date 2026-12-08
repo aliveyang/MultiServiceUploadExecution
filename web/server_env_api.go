@@ -46,6 +46,12 @@ func (s *Server) resolveServerConfigForRequest(r *http.Request, incoming config.
 
 	expanded := config.ExpandEnvVariables(tmpCfg)
 	srv := expanded.Servers[0]
+	if err == nil && orig != nil && strings.TrimSpace(srv.JumpServerID) != "" {
+		expandedOrig := config.ExpandEnvVariables(orig)
+		if expandedOrig != nil {
+			srv = config.ResolveServerJumpChain(srv, expandedOrig.Servers)
+		}
+	}
 	srv.Host = strings.TrimSpace(srv.Host)
 	srv.Username = strings.TrimSpace(srv.Username)
 	srv.PrivateKeyPath = strings.TrimSpace(srv.PrivateKeyPath)

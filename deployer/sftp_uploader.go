@@ -1,6 +1,8 @@
 package deployer
 
 import (
+	"archive/tar"
+	"compress/gzip"
 	"context"
 	"fmt"
 	"io"
@@ -28,9 +30,11 @@ type UploadProgress struct {
 
 // UploadStats 上传完成统计
 type UploadStats struct {
-	TotalFiles int
-	TotalBytes int64
-	Duration   time.Duration
+	TotalFiles   int
+	SkippedFiles int
+	TotalBytes   int64
+	Duration     time.Duration
+	Backups      []BackupRecord
 }
 
 // UploadStepOptions 单步 SFTP 上传参数
@@ -41,12 +45,15 @@ type UploadStepOptions struct {
 	Exclude      []string
 	CleanRemote  bool
 	BackupRemote bool
+	BackupKeep   int
+	TransferMode string // sftp | archive | incremental
 	OnProgress   func(UploadProgress)
 	OnLog        func(string)
 }
 
 // SFTPUploader 封装 SFTP 文件与目录传输
 type SFTPUploader struct {
+	sshClient   *SSHClient
 	sftpClient  *sftp.Client
 	log         *logger.ServiceLogger
 	createdDirs map[string]bool
@@ -67,6 +74,7 @@ func NewSFTPUploader(sshClient *SSHClient, log *logger.ServiceLogger) (*SFTPUplo
 		return nil, fmt.Errorf("初始化 SFTP 子系统失败: %w", err)
 	}
 	return &SFTPUploader{
+		sshClient:   sshClient,
 		sftpClient:  client,
 		log:         log,
 		createdDirs: make(map[string]bool),
@@ -161,10 +169,15 @@ func (u *SFTPUploader) UploadStepContext(ctx context.Context, opts UploadStepOpt
 		}
 		cleanedByBackup := false
 		if opts.BackupRemote {
-			if backed, bErr := u.backupIfExists(remotePath, emit); bErr != nil {
+			if backed, bakPath, bErr := u.backupIfExists(remotePath, opts.BackupKeep, emit); bErr != nil {
 				return nil, bErr
-			} else {
-				cleanedByBackup = backed
+			} else if backed {
+				cleanedByBackup = true
+				stats.Backups = append(stats.Backups, BackupRecord{
+					TargetPath: strings.TrimRight(remotePath, "/"),
+					BackupPath: bakPath,
+					IsDir:      true,
+				})
 			}
 		}
 		if !cleanedByBackup {
@@ -174,6 +187,7 @@ func (u *SFTPUploader) UploadStepContext(ctx context.Context, opts UploadStepOpt
 		}
 	}
 
+	incremental := strings.EqualFold(strings.TrimSpace(opts.TransferMode), config.TransferIncremental) && !opts.CleanRemote
 	for _, src := range sources {
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("上传被中止 (canceled): %w", err)
@@ -184,7 +198,7 @@ func (u *SFTPUploader) UploadStepContext(ctx context.Context, opts UploadStepOpt
 		}
 		if fi.IsDir() {
 			targetDir := path.Join(remotePath, filepath.Base(src))
-			if err := u.uploadDirContext(ctx, src, targetDir, opts.Exclude, stats, tracker, emit); err != nil {
+			if err := u.uploadDirContext(ctx, src, targetDir, opts.Exclude, incremental, stats, tracker, emit); err != nil {
 				return nil, err
 			}
 			continue
@@ -195,8 +209,13 @@ func (u *SFTPUploader) UploadStepContext(ctx context.Context, opts UploadStepOpt
 			targetFile = path.Join(remotePath, filepath.Base(src))
 		}
 		if opts.BackupRemote && !(isTargetDir && opts.CleanRemote) {
-			if err := u.backupRemoteTarget(targetFile, emit); err != nil {
+			if backed, bakPath, err := u.backupRemoteTarget(targetFile, opts.BackupKeep, emit); err != nil {
 				return nil, err
+			} else if backed {
+				stats.Backups = append(stats.Backups, BackupRecord{
+					TargetPath: strings.TrimRight(targetFile, "/"),
+					BackupPath: bakPath,
+				})
 			}
 		} else if !isTargetDir && opts.CleanRemote && !opts.BackupRemote {
 			if config.IsDangerousRemotePath(targetFile) {
@@ -207,28 +226,38 @@ func (u *SFTPUploader) UploadStepContext(ctx context.Context, opts UploadStepOpt
 			}
 		}
 		emit(fmt.Sprintf("正在上传文件: %s -> %s (%s)", src, targetFile, formatBytes(fi.Size())))
-		if err := u.uploadFileContext(ctx, src, targetFile, stats, tracker); err != nil {
+		if err := u.uploadFileContext(ctx, src, targetFile, incremental, stats, tracker); err != nil {
 			return nil, err
 		}
 	}
 
 	tracker.finish()
 	stats.Duration = time.Since(startTime)
-	emit(fmt.Sprintf("上传完成：共 %d 个文件 (%s)，耗时 %v", stats.TotalFiles, formatBytes(stats.TotalBytes), stats.Duration.Round(time.Millisecond)))
+	if stats.SkippedFiles > 0 {
+		emit(fmt.Sprintf("上传完成：新传 %d 个文件 (%s)，跳过未变更 %d 个，耗时 %v", stats.TotalFiles, formatBytes(stats.TotalBytes), stats.SkippedFiles, stats.Duration.Round(time.Millisecond)))
+	} else {
+		emit(fmt.Sprintf("上传完成：共 %d 个文件 (%s)，耗时 %v", stats.TotalFiles, formatBytes(stats.TotalBytes), stats.Duration.Round(time.Millisecond)))
+	}
 	return stats, nil
 }
 
 func (u *SFTPUploader) uploadSingleDirStep(ctx context.Context, localDir, remoteDir string, totalBytes int64, opts UploadStepOptions, emit func(string)) (*UploadStats, error) {
 	cleaned := false
+	var backups []BackupRecord
 	if opts.BackupRemote {
 		if config.IsDangerousRemotePath(remoteDir) {
 			return nil, fmt.Errorf("拒绝备份高危远端路径 %q", remoteDir)
 		}
-		if backed, err := u.backupIfExists(remoteDir, emit); err != nil {
+		if backed, bakPath, err := u.backupIfExists(remoteDir, opts.BackupKeep, emit); err != nil {
 			return nil, err
 		} else if backed {
 			// 重命名备份后目标目录已移走，视同已清空
 			cleaned = true
+			backups = append(backups, BackupRecord{
+				TargetPath: strings.TrimRight(remoteDir, "/"),
+				BackupPath: bakPath,
+				IsDir:      true,
+			})
 		}
 	}
 
@@ -241,54 +270,146 @@ func (u *SFTPUploader) uploadSingleDirStep(ctx context.Context, localDir, remote
 		}
 	}
 
+	mode := strings.ToLower(strings.TrimSpace(opts.TransferMode))
+	if mode == config.TransferArchive {
+		stats, err := u.uploadDirArchiveContext(ctx, localDir, remoteDir, opts.Exclude, opts.OnProgress, emit)
+		if err != nil {
+			return nil, err
+		}
+		stats.Backups = backups
+		return stats, nil
+	}
+
 	startTime := time.Now()
 	tracker := &progressTracker{
 		total:     totalBytes,
 		startTime: startTime,
 		onUpdate:  opts.OnProgress,
 	}
-	stats := &UploadStats{}
+	stats := &UploadStats{Backups: backups}
+	incremental := mode == config.TransferIncremental && !cleaned && !opts.CleanRemote
 
 	emit(fmt.Sprintf("正在上传目录: %s -> %s (%s)", localDir, remoteDir, formatBytes(totalBytes)))
-	if err := u.uploadDirContext(ctx, localDir, remoteDir, opts.Exclude, stats, tracker, emit); err != nil {
+	if err := u.uploadDirContext(ctx, localDir, remoteDir, opts.Exclude, incremental, stats, tracker, emit); err != nil {
 		return nil, err
 	}
 
 	tracker.finish()
 	stats.Duration = time.Since(startTime)
-	emit(fmt.Sprintf("上传完成：共 %d 个文件 (%s)，耗时 %v", stats.TotalFiles, formatBytes(stats.TotalBytes), stats.Duration.Round(time.Millisecond)))
+	if stats.SkippedFiles > 0 {
+		emit(fmt.Sprintf("上传完成：新传 %d 个文件 (%s)，跳过未变更 %d 个，耗时 %v", stats.TotalFiles, formatBytes(stats.TotalBytes), stats.SkippedFiles, stats.Duration.Round(time.Millisecond)))
+	} else {
+		emit(fmt.Sprintf("上传完成：共 %d 个文件 (%s)，耗时 %v", stats.TotalFiles, formatBytes(stats.TotalBytes), stats.Duration.Round(time.Millisecond)))
+	}
 	return stats, nil
 }
 
-func (u *SFTPUploader) backupRemoteTarget(targetFile string, emit func(string)) error {
+func (u *SFTPUploader) backupRemoteTarget(targetFile string, keep int, emit func(string)) (bool, string, error) {
 	if config.IsDangerousRemotePath(targetFile) {
-		return fmt.Errorf("拒绝备份高危远端路径 %q", targetFile)
+		return false, "", fmt.Errorf("拒绝备份高危远端路径 %q", targetFile)
 	}
-	_, err := u.backupIfExists(targetFile, emit)
-	return err
+	return u.backupIfExists(targetFile, keep, emit)
 }
 
-func (u *SFTPUploader) backupIfExists(remoteTarget string, emit func(string)) (bool, error) {
+func (u *SFTPUploader) backupIfExists(remoteTarget string, keep int, emit func(string)) (bool, string, error) {
 	if config.IsDangerousRemotePath(remoteTarget) {
-		return false, fmt.Errorf("拒绝备份高危远端路径 %q", remoteTarget)
+		return false, "", fmt.Errorf("拒绝备份高危远端路径 %q", remoteTarget)
 	}
 	target := strings.TrimRight(remoteTarget, "/")
 	if target == "" {
-		return false, nil
+		return false, "", nil
 	}
 	if _, err := u.sftpClient.Stat(target); err != nil {
 		if os.IsNotExist(err) {
-			return false, nil
+			return false, "", nil
 		}
-		return false, fmt.Errorf("检查远端备份目标 %q 失败: %w", target, err)
+		return false, "", fmt.Errorf("检查远端备份目标 %q 失败: %w", target, err)
 	}
 	bakPath := fmt.Sprintf("%s.bak.%s", target, strings.ReplaceAll(time.Now().Format("20060102-150405.000"), ".", "-"))
 	emit(fmt.Sprintf("自动备份旧版本: %s -> %s", target, bakPath))
 	if err := u.sftpClient.Rename(target, bakPath); err != nil {
-		return false, fmt.Errorf("备份远端目标 %q 失败: %w", target, err)
+		return false, "", fmt.Errorf("备份远端目标 %q 失败: %w", target, err)
 	}
 	u.invalidateDirCache(target)
-	return true, nil
+	if keep > 0 {
+		u.pruneRemoteBackups(target, keep, emit)
+	}
+	return true, bakPath, nil
+}
+
+func (u *SFTPUploader) pruneRemoteBackups(target string, keep int, emit func(string)) {
+	if keep <= 0 || config.IsDangerousRemotePath(target) {
+		return
+	}
+	dir := path.Dir(target)
+	prefix := path.Base(target) + ".bak."
+	entries, err := u.sftpClient.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	var names []string
+	for _, ent := range entries {
+		name := ent.Name()
+		if strings.HasPrefix(name, prefix) {
+			names = append(names, name)
+		}
+	}
+	if len(names) <= keep {
+		return
+	}
+	sort.Slice(names, func(i, j int) bool {
+		return names[i] > names[j]
+	})
+	for _, name := range names[keep:] {
+		full := path.Join(dir, name)
+		if config.IsDangerousRemotePath(full) {
+			continue
+		}
+		if err := u.sftpClient.RemoveAll(full); err == nil {
+			emit(fmt.Sprintf("自动清理历史备份: %s", full))
+		}
+	}
+}
+
+// RestoreBackupContext 将此前备份恢复回原目标路径（供一键回滚使用）
+func (u *SFTPUploader) RestoreBackupContext(ctx context.Context, targetPath, backupPath string, emit func(string)) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("回滚被中止 (canceled): %w", err)
+	}
+	if config.IsDangerousRemotePath(targetPath) || config.IsDangerousRemotePath(backupPath) {
+		return fmt.Errorf("拒绝回滚高危远端路径 (%q <- %q)", targetPath, backupPath)
+	}
+	target := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(targetPath), "\\", "/"), "/")
+	backup := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(backupPath), "\\", "/"), "/")
+	if _, err := u.sftpClient.Stat(backup); err != nil {
+		return fmt.Errorf("远端备份 %q 不存在或不可访问: %w", backup, err)
+	}
+
+	var preRollback string
+	if _, err := u.sftpClient.Stat(target); err == nil {
+		preRollback = fmt.Sprintf("%s.pre-rollback.%s", target, strings.ReplaceAll(time.Now().Format("20060102-150405.000"), ".", "-"))
+		if emit != nil {
+			emit(fmt.Sprintf("暂存当前版本: %s -> %s", target, preRollback))
+		}
+		if rErr := u.sftpClient.Rename(target, preRollback); rErr != nil {
+			return fmt.Errorf("暂存当前目标 %q 失败: %w", target, rErr)
+		}
+	}
+
+	if emit != nil {
+		emit(fmt.Sprintf("正在回滚恢复备份: %s -> %s", backup, target))
+	}
+	if err := u.sftpClient.Rename(backup, target); err != nil {
+		if preRollback != "" {
+			_ = u.sftpClient.Rename(preRollback, target)
+		}
+		return fmt.Errorf("恢复备份 %q 到 %q 失败: %w", backup, target, err)
+	}
+	u.invalidateDirCache(target)
+	if preRollback != "" && !config.IsDangerousRemotePath(preRollback) {
+		_ = u.sftpClient.RemoveAll(preRollback)
+	}
+	return nil
 }
 
 func (u *SFTPUploader) cleanRemoteIfExists(remoteTarget string, emit func(string)) error {
@@ -379,7 +500,144 @@ func calcSourcesTotalBytes(sources []string, exclude []string) (int64, error) {
 	return total, nil
 }
 
-func (u *SFTPUploader) uploadDirContext(ctx context.Context, localDir, remoteDir string, excludePatterns []string, stats *UploadStats, tracker *progressTracker, emit func(string)) error {
+func (u *SFTPUploader) uploadDirArchiveContext(ctx context.Context, localDir, remoteDir string, excludePatterns []string, onProgress func(UploadProgress), emit func(string)) (*UploadStats, error) {
+	if u.sshClient == nil {
+		return nil, fmt.Errorf("压缩打包上传需要有效的 SSH 会话")
+	}
+	startTime := time.Now()
+	tmpFile, err := os.CreateTemp("", "easydeploy-pkg-*.tar.gz")
+	if err != nil {
+		return nil, fmt.Errorf("创建本地临时压缩包失败: %w", err)
+	}
+	tmpLocal := tmpFile.Name()
+	defer os.Remove(tmpLocal)
+
+	emit(fmt.Sprintf("正在打包目录为 tar.gz: %s", localDir))
+	fileCnt, rawBytes, err := packDirectoryTarGz(ctx, localDir, excludePatterns, tmpFile)
+	if closeErr := tmpFile.Close(); err == nil && closeErr != nil {
+		err = closeErr
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	fi, err := os.Stat(tmpLocal)
+	if err != nil {
+		return nil, fmt.Errorf("读取打包产物信息失败: %w", err)
+	}
+	archiveSize := fi.Size()
+	if config.IsDangerousRemotePath(remoteDir) {
+		return nil, fmt.Errorf("拒绝向高危远端路径 %q 解压发布包", remoteDir)
+	}
+	cleanRemoteDir := path.Clean(strings.ReplaceAll(strings.TrimSpace(remoteDir), "\\", "/"))
+	if err := u.ensureRemoteDir(cleanRemoteDir); err != nil {
+		return nil, fmt.Errorf("创建远端目录 %q 失败: %w", cleanRemoteDir, err)
+	}
+
+	tmpRemote := path.Join(cleanRemoteDir, fmt.Sprintf(".easydeploy-pkg-%d.tar.gz", time.Now().UnixNano()))
+	defer func() { _ = u.sftpClient.Remove(tmpRemote) }()
+
+	emit(fmt.Sprintf("正在上传压缩包 (%d 个文件，原大小 %s -> 压缩后 %s) -> %s", fileCnt, formatBytes(rawBytes), formatBytes(archiveSize), cleanRemoteDir))
+	tracker := &progressTracker{
+		total:     archiveSize,
+		startTime: startTime,
+		onUpdate:  onProgress,
+	}
+	pkgStats := &UploadStats{}
+	if err := u.uploadFileContext(ctx, tmpLocal, tmpRemote, false, pkgStats, tracker); err != nil {
+		return nil, err
+	}
+	tracker.finish()
+
+	emit("正在远端解压发布包...")
+	extractCmd := fmt.Sprintf("mkdir -p %s && tar -xzf %s -C %s", shellSingleQuote(cleanRemoteDir), shellSingleQuote(tmpRemote), shellSingleQuote(cleanRemoteDir))
+	if err := u.sshClient.ExecuteRemoteCommandWithOptions(ctx, extractCmd, false, func(line string) { emit(line) }); err != nil {
+		return nil, fmt.Errorf("远端解压发布包失败: %w", err)
+	}
+
+	dur := time.Since(startTime)
+	emit(fmt.Sprintf("压缩包发布完成：共 %d 个文件 (传输 %s)，耗时 %v", fileCnt, formatBytes(archiveSize), dur.Round(time.Millisecond)))
+	return &UploadStats{
+		TotalFiles: fileCnt,
+		TotalBytes: archiveSize,
+		Duration:   dur,
+	}, nil
+}
+
+func packDirectoryTarGz(ctx context.Context, localDir string, excludePatterns []string, dst io.Writer) (int, int64, error) {
+	gw := gzip.NewWriter(dst)
+	tw := tar.NewWriter(gw)
+	var fileCnt int
+	var rawBytes int64
+
+	walkErr := filepath.WalkDir(localDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("打包被中止 (canceled): %w", ctxErr)
+		}
+		if p == localDir {
+			return nil
+		}
+		name := d.Name()
+		if shouldExclude(name, excludePatterns) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(localDir, p)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(rel)
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			hdr, err := tar.FileInfoHeader(info, "")
+			if err != nil {
+				return err
+			}
+			hdr.Name = relSlash + "/"
+			return tw.WriteHeader(hdr)
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		hdr, err := tar.FileInfoHeader(info, "")
+		if err != nil {
+			return err
+		}
+		hdr.Name = relSlash
+		if err := tw.WriteHeader(hdr); err != nil {
+			return err
+		}
+		f, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		n, copyErr := io.Copy(tw, f)
+		_ = f.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		fileCnt++
+		rawBytes += n
+		return nil
+	})
+	if closeErr := tw.Close(); walkErr == nil && closeErr != nil {
+		walkErr = closeErr
+	}
+	if closeErr := gw.Close(); walkErr == nil && closeErr != nil {
+		walkErr = closeErr
+	}
+	return fileCnt, rawBytes, walkErr
+}
+
+func (u *SFTPUploader) uploadDirContext(ctx context.Context, localDir, remoteDir string, excludePatterns []string, incremental bool, stats *UploadStats, tracker *progressTracker, emit func(string)) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("上传被中止 (canceled): %w", err)
 	}
@@ -403,11 +661,11 @@ func (u *SFTPUploader) uploadDirContext(ctx context.Context, localDir, remoteDir
 		localSub := filepath.Join(localDir, name)
 		remoteSub := path.Join(remoteDir, name)
 		if entry.IsDir() {
-			if err := u.uploadDirContext(ctx, localSub, remoteSub, excludePatterns, stats, tracker, emit); err != nil {
+			if err := u.uploadDirContext(ctx, localSub, remoteSub, excludePatterns, incremental, stats, tracker, emit); err != nil {
 				return err
 			}
 		} else {
-			if err := u.uploadFileContext(ctx, localSub, remoteSub, stats, tracker); err != nil {
+			if err := u.uploadFileContext(ctx, localSub, remoteSub, incremental, stats, tracker); err != nil {
 				return err
 			}
 		}
@@ -415,7 +673,7 @@ func (u *SFTPUploader) uploadDirContext(ctx context.Context, localDir, remoteDir
 	return nil
 }
 
-func (u *SFTPUploader) uploadFileContext(ctx context.Context, localFilePath, remoteFilePath string, stats *UploadStats, tracker *progressTracker) error {
+func (u *SFTPUploader) uploadFileContext(ctx context.Context, localFilePath, remoteFilePath string, incremental bool, stats *UploadStats, tracker *progressTracker) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("上传被中止 (canceled): %w", err)
 	}
@@ -441,6 +699,11 @@ func (u *SFTPUploader) uploadFileContext(ctx context.Context, localFilePath, rem
 	if existingInfo, statErr := u.sftpClient.Stat(remoteFilePath); statErr == nil && !existingInfo.IsDir() {
 		origPerm = existingInfo.Mode().Perm()
 		hasExisting = true
+		if incremental && existingInfo.Size() == srcStat.Size() && existingInfo.ModTime().Unix() >= srcStat.ModTime().Unix() {
+			tracker.add(srcStat.Size(), filepath.Base(localFilePath))
+			stats.SkippedFiles++
+			return nil
+		}
 	}
 
 	tmpRemotePath := path.Join(remoteDir, fmt.Sprintf(".%s.easydeploy.tmp.%d", path.Base(remoteFilePath), time.Now().UnixNano()))
@@ -524,6 +787,7 @@ func (u *SFTPUploader) uploadFileContext(ctx context.Context, localFilePath, rem
 	if err := u.atomicReplaceRemoteFile(tmpRemotePath, remoteFilePath); err != nil {
 		return fmt.Errorf("原子替换远端文件 %q 失败: %w", remoteFilePath, err)
 	}
+	_ = u.sftpClient.Chtimes(remoteFilePath, srcStat.ModTime(), srcStat.ModTime())
 	cleanedTmp = true
 
 	stats.TotalFiles++

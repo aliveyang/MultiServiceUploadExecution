@@ -4,20 +4,23 @@ import "time"
 
 // 结构化运行事件类型（用于实时树、进度条、隔离日志与历史归档）
 const (
-	EventRunStarted   = "run_started"
-	EventNodeStarted  = "node_started"
-	EventStepStarted  = "step_started"
-	EventStepProgress = "step_progress"
-	EventStepLog      = "step_log"
-	EventStepFinished = "step_finished"
-	EventNodeFinished = "node_finished"
-	EventRunFinished  = "run_finished"
+	EventRunStarted    = "run_started"
+	EventNodeStarted   = "node_started"
+	EventStepStarted   = "step_started"
+	EventStepProgress  = "step_progress"
+	EventStepLog       = "step_log"
+	EventStepFinished  = "step_finished"
+	EventNodeFinished  = "node_finished"
+	EventCanaryWaiting = "canary_waiting"
+	EventCanaryResumed = "canary_resumed"
+	EventRunFinished   = "run_finished"
 )
 
 // 执行状态常量
 const (
 	StatusPending  = "pending"
 	StatusRunning  = "running"
+	StatusWaiting  = "waiting"
 	StatusOK       = "ok"
 	StatusSuccess  = "success"
 	StatusFailed   = "failed"
@@ -31,14 +34,22 @@ type RunEvent struct {
 	Payload any    `json:"payload"`
 }
 
+// BackupRecord 单次上传生成的远端备份路径记录
+type BackupRecord struct {
+	TargetPath string `json:"targetPath"`
+	BackupPath string `json:"backupPath"`
+	IsDir      bool   `json:"isDir,omitempty"`
+}
+
 // StepRecord 节点内单步执行记录
 type StepRecord struct {
-	StepID     string `json:"stepId"`
-	Name       string `json:"name"`
-	Type       string `json:"type"`
-	Status     string `json:"status"`
-	DurationMs int64  `json:"durationMs,omitempty"`
-	Error      string `json:"error,omitempty"`
+	StepID     string         `json:"stepId"`
+	Name       string         `json:"name"`
+	Type       string         `json:"type"`
+	Status     string         `json:"status"`
+	DurationMs int64          `json:"durationMs,omitempty"`
+	Error      string         `json:"error,omitempty"`
+	Backups    []BackupRecord `json:"backups,omitempty"`
 }
 
 // NodeRecord 执行单元记录（一个任务的本地一次执行，或任务在某台服务器上的执行）
@@ -65,18 +76,24 @@ type TaskOverrideRecord struct {
 
 // RunRecord 单次发布的完整结构化记录（用于实时观测与历史回看）
 type RunRecord struct {
-	ID           string                        `json:"id"`
-	EnvID        string                        `json:"envId"`
-	EnvName      string                        `json:"envName"`
-	Status       string                        `json:"status"`
-	Start        time.Time                     `json:"start"`
-	End          time.Time                     `json:"end,omitempty"`
-	DurationMs   int64                         `json:"durationMs,omitempty"`
-	TotalNodes   int                           `json:"totalNodes"`
-	SuccessNodes int                           `json:"successNodes"`
-	FailedNodes  int                           `json:"failedNodes"`
-	Overrides    map[string]TaskOverrideRecord `json:"overrides,omitempty"`
-	Nodes        []NodeRecord                  `json:"nodes"`
+	ID            string                        `json:"id"`
+	EnvID         string                        `json:"envId"`
+	EnvName       string                        `json:"envName"`
+	Status        string                        `json:"status"`
+	Note          string                        `json:"note,omitempty"`
+	Trigger       string                        `json:"trigger,omitempty"`    // web | cli | retry | rollback
+	Strategy      string                        `json:"strategy,omitempty"`   // parallel | rolling | canary
+	RollbackOf    string                        `json:"rollbackOf,omitempty"` // 回滚来源批次 ID
+	CanaryPaused  bool                          `json:"canaryPaused,omitempty"`
+	CanaryMessage string                        `json:"canaryMessage,omitempty"`
+	Start         time.Time                     `json:"start"`
+	End           time.Time                     `json:"end,omitempty"`
+	DurationMs    int64                         `json:"durationMs,omitempty"`
+	TotalNodes    int                           `json:"totalNodes"`
+	SuccessNodes  int                           `json:"successNodes"`
+	FailedNodes   int                           `json:"failedNodes"`
+	Overrides     map[string]TaskOverrideRecord `json:"overrides,omitempty"`
+	Nodes         []NodeRecord                  `json:"nodes"`
 }
 
 // Clone 返回 RunRecord 的深拷贝副本
@@ -97,6 +114,11 @@ func (r *RunRecord) Clone() *RunRecord {
 	for i := range r.Nodes {
 		cp.Nodes[i] = r.Nodes[i]
 		cp.Nodes[i].Steps = append([]StepRecord(nil), r.Nodes[i].Steps...)
+		for j := range cp.Nodes[i].Steps {
+			if len(cp.Nodes[i].Steps[j].Backups) > 0 {
+				cp.Nodes[i].Steps[j].Backups = append([]BackupRecord(nil), cp.Nodes[i].Steps[j].Backups...)
+			}
+		}
 	}
 	return &cp
 }
@@ -136,11 +158,21 @@ type StepLogPayload struct {
 
 // StepFinishedPayload 步骤结束事件载荷
 type StepFinishedPayload struct {
-	NodeKey    string `json:"nodeKey"`
-	StepID     string `json:"stepId"`
-	Status     string `json:"status"`
-	DurationMs int64  `json:"durationMs"`
-	Error      string `json:"error,omitempty"`
+	NodeKey    string         `json:"nodeKey"`
+	StepID     string         `json:"stepId"`
+	Status     string         `json:"status"`
+	DurationMs int64          `json:"durationMs"`
+	Error      string         `json:"error,omitempty"`
+	Backups    []BackupRecord `json:"backups,omitempty"`
+}
+
+// CanaryWaitingPayload 金丝雀暂停等待人工放行事件载荷
+type CanaryWaitingPayload struct {
+	TaskID         string `json:"taskId"`
+	TaskName       string `json:"taskName"`
+	ServerName     string `json:"serverName"`
+	RemainingCount int    `json:"remainingCount"`
+	Message        string `json:"message"`
 }
 
 // NodeFinishedPayload 节点结束事件载荷

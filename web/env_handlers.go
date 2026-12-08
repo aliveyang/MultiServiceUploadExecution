@@ -251,6 +251,7 @@ func (s *Server) handleExportEnv(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleImportEnv(w http.ResponseWriter, r *http.Request) {
 	p, envID := s.resolveEnvPath(r)
+	mode := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("mode")))
 	var incoming config.EnvConfig
 	if err := json.NewDecoder(r.Body).Decode(&incoming); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "导入 JSON 格式无效: "+err.Error())
@@ -264,14 +265,208 @@ func (s *Server) handleImportEnv(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusConflict, "部署执行中，禁止导入覆写当前环境")
 		return
 	}
-	// 导入时保留同一服务器 ID 的原掩码凭据；脱敏导出的空凭据字段留空等待补填
-	if orig, err := config.LoadRawEnvConfig(p); err == nil && orig != nil {
-		config.MergePreservingSecrets(orig, &incoming)
+
+	orig, origErr := config.LoadRawEnvConfig(p)
+	var finalCfg *config.EnvConfig
+	if mode == "merge" && origErr == nil && orig != nil {
+		finalCfg = mergeEnvConfigPreserveLocal(orig, &incoming)
+	} else {
+		// 覆盖导入时保留同一服务器 ID 的原掩码凭据；脱敏导出的空凭据字段留空等待补填
+		if origErr == nil && orig != nil {
+			config.MergePreservingSecrets(orig, &incoming)
+		}
+		finalCfg = &incoming
 	}
-	if err := config.SaveEnvConfig(p, &incoming); err != nil {
+
+	if err := config.SaveEnvConfig(p, finalCfg); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	logger.System("已导入配置到环境 [%s]", envID)
-	writeJSON(w, http.StatusOK, config.MaskConfig(&incoming))
+	logger.System("已导入配置到环境 [%s] (mode=%s)", envID, mode)
+	writeJSON(w, http.StatusOK, config.MaskConfig(finalCfg))
+}
+
+// mergeEnvConfigPreserveLocal 增量合并导入配置：保留当前环境的服务器池及已有任务的服务器绑定与本地目录
+func mergeEnvConfigPreserveLocal(orig, incoming *config.EnvConfig) *config.EnvConfig {
+	merged := *orig
+	srvExists := make(map[string]bool, len(orig.Servers))
+	merged.Servers = append([]config.ServerConfig(nil), orig.Servers...)
+	for _, sv := range orig.Servers {
+		srvExists[sv.ID] = true
+	}
+	for _, sv := range incoming.Servers {
+		if sv.ID != "" && !srvExists[sv.ID] {
+			srvExists[sv.ID] = true
+			if sv.Password == config.SecretMask {
+				sv.Password = ""
+			}
+			if sv.Passphrase == config.SecretMask {
+				sv.Passphrase = ""
+			}
+			merged.Servers = append(merged.Servers, sv)
+		}
+	}
+
+	vars := make(map[string]string, len(orig.Variables)+len(incoming.Variables))
+	for k, v := range orig.Variables {
+		vars[k] = v
+	}
+	for k, v := range incoming.Variables {
+		vars[k] = v
+	}
+	merged.Variables = vars
+
+	origTaskIdx := make(map[string]int, len(orig.Tasks))
+	merged.Tasks = append([]config.TaskConfig(nil), orig.Tasks...)
+	for i, t := range orig.Tasks {
+		origTaskIdx[t.ID] = i
+	}
+	for _, incT := range incoming.Tasks {
+		if idx, ok := origTaskIdx[incT.ID]; ok {
+			existing := merged.Tasks[idx]
+			incT.ServerIDs = existing.ServerIDs
+			if strings.TrimSpace(existing.WorkDir) != "" {
+				incT.WorkDir = existing.WorkDir
+			}
+			merged.Tasks[idx] = incT
+		} else {
+			filteredSrvs := make([]string, 0, len(incT.ServerIDs))
+			for _, sid := range incT.ServerIDs {
+				if srvExists[sid] {
+					filteredSrvs = append(filteredSrvs, sid)
+				}
+			}
+			incT.ServerIDs = filteredSrvs
+			origTaskIdx[incT.ID] = len(merged.Tasks)
+			merged.Tasks = append(merged.Tasks, incT)
+		}
+	}
+
+	presetIdx := make(map[string]int, len(orig.Presets))
+	merged.Presets = append([]config.PresetConfig(nil), orig.Presets...)
+	for i, pr := range orig.Presets {
+		presetIdx[pr.ID] = i
+	}
+	for _, pr := range incoming.Presets {
+		if idx, ok := presetIdx[pr.ID]; ok {
+			merged.Presets[idx] = pr
+		} else {
+			presetIdx[pr.ID] = len(merged.Presets)
+			merged.Presets = append(merged.Presets, pr)
+		}
+	}
+	return &merged
+}
+
+func (s *Server) handleSyncTasks(w http.ResponseWriter, r *http.Request) {
+	_, srcEnvID := s.resolveEnvPath(r)
+	var req struct {
+		TargetEnv string   `json:"targetEnv"`
+		TaskIDs   []string `json:"taskIds"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "请求格式不正确")
+		return
+	}
+	targetEnv := strings.TrimSpace(req.TargetEnv)
+	if !config.IsValidEnvID(targetEnv) {
+		writeJSONError(w, http.StatusBadRequest, "目标环境标识无效")
+		return
+	}
+	if targetEnv == srcEnvID {
+		writeJSONError(w, http.StatusBadRequest, "目标环境不能与当前源环境相同")
+		return
+	}
+	if len(req.TaskIDs) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "请先选择要同步的任务")
+		return
+	}
+
+	srcPath, err := config.GetEnvPath(s.workspaceDir, srcEnvID)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	dstPath, err := config.GetEnvPath(s.workspaceDir, targetEnv)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
+	if s.isDeploying.Load() {
+		writeJSONError(w, http.StatusConflict, "部署执行中，暂不允许跨环境同步任务")
+		return
+	}
+
+	srcCfg, err := config.LoadRawEnvConfig(srcPath)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "读取源环境失败: "+err.Error())
+		return
+	}
+	dstCfg, err := config.LoadRawEnvConfig(dstPath)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "目标环境不存在或配置损坏: "+err.Error())
+		return
+	}
+
+	dstTaskIdx := make(map[string]int, len(dstCfg.Tasks))
+	for i, t := range dstCfg.Tasks {
+		dstTaskIdx[t.ID] = i
+	}
+	synced := 0
+	for _, tid := range req.TaskIDs {
+		srcTask := srcCfg.FindTask(tid)
+		if srcTask == nil {
+			continue
+		}
+		cp := *srcTask
+		cp.Tags = append([]string(nil), srcTask.Tags...)
+		cp.Steps = append([]config.StepConfig(nil), srcTask.Steps...)
+		for j := range cp.Steps {
+			if srcTask.Steps[j].Exclude != nil {
+				cp.Steps[j].Exclude = append([]string(nil), srcTask.Steps[j].Exclude...)
+			}
+		}
+		if idx, exists := dstTaskIdx[cp.ID]; exists {
+			existing := dstCfg.Tasks[idx]
+			cp.ServerIDs = existing.ServerIDs
+			if strings.TrimSpace(existing.WorkDir) != "" {
+				cp.WorkDir = existing.WorkDir
+			}
+			dstCfg.Tasks[idx] = cp
+		} else {
+			cp.ServerIDs = []string{}
+			dstTaskIdx[cp.ID] = len(dstCfg.Tasks)
+			dstCfg.Tasks = append(dstCfg.Tasks, cp)
+		}
+		synced++
+	}
+	if synced == 0 {
+		writeJSONError(w, http.StatusBadRequest, "未在源环境中找到指定任务")
+		return
+	}
+	if len(srcCfg.Variables) > 0 {
+		if dstCfg.Variables == nil {
+			dstCfg.Variables = make(map[string]string)
+		}
+		for k, v := range srcCfg.Variables {
+			if _, exists := dstCfg.Variables[k]; !exists {
+				dstCfg.Variables[k] = v
+			}
+		}
+	}
+
+	if err := config.SaveEnvConfig(dstPath, dstCfg); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	logger.System("已将 %d 个任务从 [%s] 同步到 [%s]", synced, srcEnvID, targetEnv)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "ok",
+		"synced": synced,
+		"target": targetEnv,
+	})
 }

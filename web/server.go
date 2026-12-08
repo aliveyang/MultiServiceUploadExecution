@@ -65,10 +65,16 @@ type Server struct {
 
 	hub *SSEHub
 
-	runMu          sync.RWMutex
-	currentRun     *deployer.RunRecord
-	currentNodeIdx map[string]int
-	currentLogs    map[string][]deployer.StepLogPayload
+	runMu            sync.RWMutex
+	currentRun       *deployer.RunRecord
+	currentNodeIdx   map[string]int
+	currentLogs      map[string][]deployer.StepLogPayload
+	currentTruncated map[string]bool
+
+	canaryMu sync.Mutex
+	canaryCh chan struct{}
+
+	OnRunFinished func(*deployer.RunRecord)
 
 	history          *historyStore
 	settingsMu       sync.RWMutex
@@ -84,13 +90,14 @@ func NewServer(addr, workspaceDir string) *Server {
 	_ = config.EnsureWorkspaceDir(wsDir)
 
 	s := &Server{
-		addr:           addr,
-		workspaceDir:   wsDir,
-		currentEnv:     config.DefaultEnvID,
-		shutdownCh:     make(chan struct{}),
-		hub:            newSSEHub(),
-		currentNodeIdx: make(map[string]int),
-		currentLogs:    make(map[string][]deployer.StepLogPayload),
+		addr:             addr,
+		workspaceDir:     wsDir,
+		currentEnv:       config.DefaultEnvID,
+		shutdownCh:       make(chan struct{}),
+		hub:              newSSEHub(),
+		currentNodeIdx:   make(map[string]int),
+		currentLogs:      make(map[string][]deployer.StepLogPayload),
+		currentTruncated: make(map[string]bool),
 	}
 	s.history = newHistoryStore(s.workspaceDir)
 
@@ -208,9 +215,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/env", s.handleSaveEnv)
 	mux.HandleFunc("GET /api/env/export", s.handleExportEnv)
 	mux.HandleFunc("POST /api/env/import", s.handleImportEnv)
+	mux.HandleFunc("POST /api/env/sync-tasks", s.handleSyncTasks)
 
 	// 服务器测通与用户级环境变量管理
 	mux.HandleFunc("POST /api/servers/test", s.handleTestServer)
+	mux.HandleFunc("POST /api/servers/test-all", s.handleTestAllServers)
 	mux.HandleFunc("POST /api/servers/env/list", s.handleServerEnvList)
 	mux.HandleFunc("POST /api/servers/env/apply", s.handleServerEnvApply)
 
@@ -219,9 +228,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/templates", s.handleSaveTemplates)
 	mux.HandleFunc("POST /api/templates/reset", s.handleResetTemplates)
 
-	// 发布执行、重试、中止与状态流
+	// 发布执行、重试、回滚、预检、金丝雀放行、中止与状态流
 	mux.HandleFunc("POST /api/deploy", s.handleDeploy)
 	mux.HandleFunc("POST /api/deploy/retry", s.handleDeployRetry)
+	mux.HandleFunc("POST /api/deploy/rollback", s.handleDeployRollback)
+	mux.HandleFunc("POST /api/deploy/preflight", s.handleDeployPreflight)
+	mux.HandleFunc("POST /api/deploy/canary/continue", s.handleDeployCanaryContinue)
 	mux.HandleFunc("POST /api/deploy/cancel", s.handleDeployCancel)
 	mux.HandleFunc("GET /api/deploy/current", s.handleDeployCurrent)
 	mux.HandleFunc("GET /api/deploy/events", s.handleSSE)
@@ -229,6 +241,7 @@ func (s *Server) Handler() http.Handler {
 	// 发布历史与设置、系统对话框、健康探针
 	mux.HandleFunc("GET /api/history", s.handleHistoryList)
 	mux.HandleFunc("GET /api/history/{id}", s.handleHistoryDetail)
+	mux.HandleFunc("GET /api/history/{id}/export", s.handleHistoryExport)
 	mux.HandleFunc("POST /api/system/pick-path", s.handlePickPath)
 	mux.HandleFunc("GET /api/settings", s.handleGetSettings)
 	mux.HandleFunc("POST /api/settings", s.handleSaveSettings)

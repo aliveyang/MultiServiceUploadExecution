@@ -297,3 +297,81 @@ func TestSettingsLoopbackAndMaxPerServerAndLoadProfile(t *testing.T) {
 		t.Fatal("mutating cloned LoadProfile leaked into original")
 	}
 }
+
+func TestJumpServerValidationAndResolution(t *testing.T) {
+	t.Setenv("JUMP_PWD", "jump-secret")
+
+	// 自指应失败
+	selfCfg := DefaultEnvConfig("test", "t", EnvLevelTest)
+	selfCfg.Servers = []ServerConfig{{ID: "s1", Host: "10.0.0.1", Username: "root", JumpServerID: "s1"}}
+	if err := ValidateAndNormalize(selfCfg); err == nil {
+		t.Fatal("expected self-referencing jump server to fail")
+	}
+
+	// 循环引用应失败
+	cycleCfg := DefaultEnvConfig("test", "t", EnvLevelTest)
+	cycleCfg.Servers = []ServerConfig{
+		{ID: "s1", Host: "10.0.0.1", Username: "root", JumpServerID: "s2"},
+		{ID: "s2", Host: "10.0.0.2", Username: "root", JumpServerID: "s1"},
+	}
+	if err := ValidateAndNormalize(cycleCfg); err == nil {
+		t.Fatal("expected cyclic jump server chain to fail")
+	}
+
+	// 正常多跳链路展开及独立性
+	validCfg := DefaultEnvConfig("test", "t", EnvLevelTest)
+	validCfg.Servers = []ServerConfig{
+		{ID: "bastion", Name: "跳板机", Host: "1.2.3.4", Username: "ops", Password: "${JUMP_PWD}"},
+		{ID: "app", Name: "应用机", Host: "10.0.1.10", Username: "app", Password: "pwd", JumpServerID: "bastion"},
+	}
+	if err := ValidateAndNormalize(validCfg); err != nil {
+		t.Fatalf("unexpected validation error: %v", err)
+	}
+	expanded := ExpandEnvVariables(validCfg)
+	if expanded.Servers[1].JumpServer == nil || expanded.Servers[1].JumpServer.ID != "bastion" {
+		t.Fatalf("expected app server JumpServer to be resolved, got %+v", expanded.Servers[1].JumpServer)
+	}
+	if expanded.Servers[1].JumpServer.Password != "jump-secret" {
+		t.Fatalf("expected jump server env var expanded, got %q", expanded.Servers[1].JumpServer.Password)
+	}
+}
+
+func TestRenderTemplateAndResolveWorkDirAndSettings(t *testing.T) {
+	vars := BuildStepVars(
+		"prod", "生产环境", EnvLevelProd,
+		map[string]string{"APP_ROOT": "/opt/prod", "PROFILE": "prod"},
+		TaskConfig{ID: "t1", Name: "api-svc"},
+		&ServerConfig{ID: "s1", Name: "web-01", Host: "10.0.0.8", Port: 2222, Username: "deploy"},
+		"20261208-001",
+	)
+	rendered := RenderTemplate("java -Dspring.profiles.active=${PROFILE} -jar ${APP_ROOT}/${TASK_NAME}.jar && echo ${HOME} ${SERVER_HOST}:${SERVER_PORT}", vars)
+	expected := "java -Dspring.profiles.active=prod -jar /opt/prod/api-svc.jar && echo ${HOME} 10.0.0.8:2222"
+	if rendered != expected {
+		t.Fatalf("unexpected rendered template:\ngot:  %q\nwant: %q", rendered, expected)
+	}
+
+	root := filepath.Join(t.TempDir(), "projects")
+	if got := ResolveWorkDir(root, "backend/api", "sub"); got != filepath.Join(root, "backend/api", "sub") {
+		t.Fatalf("unexpected relative ResolveWorkDir: %q", got)
+	}
+	abs := filepath.Join(t.TempDir(), "abs-app")
+	if got := ResolveWorkDir(root, abs, ""); got != abs {
+		t.Fatalf("expected abs task dir preserved, got %q", got)
+	}
+	if got := ResolveWorkDir(root, "~/repo", ""); got != "~/repo" {
+		t.Fatalf("expected home-anchored dir preserved, got %q", got)
+	}
+
+	wsDir := t.TempDir()
+	dn := false
+	if err := SaveSettings(wsDir, &Settings{MaxWorkers: 8, WorkspaceRoot: root, DesktopNotify: &dn}); err != nil {
+		t.Fatalf("SaveSettings failed: %v", err)
+	}
+	loaded, err := LoadSettings(wsDir)
+	if err != nil {
+		t.Fatalf("LoadSettings failed: %v", err)
+	}
+	if loaded.WorkspaceRoot != root || loaded.EffectiveDesktopNotify() {
+		t.Fatalf("unexpected reloaded settings: root=%q notify=%v", loaded.WorkspaceRoot, loaded.EffectiveDesktopNotify())
+	}
+}

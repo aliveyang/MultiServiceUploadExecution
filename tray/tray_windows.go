@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -61,11 +62,16 @@ const (
 	wmQuitTray     = wmApp + 2
 
 	nimAdd    = 0x00000000
+	nimModify = 0x00000001
 	nimDelete = 0x00000002
 
 	nifMessage = 0x00000001
 	nifIcon    = 0x00000002
 	nifTip     = 0x00000004
+	nifInfo    = 0x00000010
+
+	niifInfo  = 0x00000001
+	niifError = 0x00000003
 
 	mfString    = 0x00000000
 	mfSeparator = 0x00000800
@@ -154,11 +160,11 @@ type winTray struct {
 	iconOwned        bool
 	opts             Options
 	nid              notifyIconDataW
-	nidAdded         bool
+	nidAdded         atomic.Bool
 	wmTaskbarCreated uint32
 	lastOpenAt       time.Time
 	menuOpen         bool
-	closing          bool
+	closing          atomic.Bool
 	quitOnce         sync.Once
 }
 
@@ -175,6 +181,30 @@ func ShowError(title, message string) {
 		uintptr(unsafe.Pointer(tPtr)),
 		mbOK|mbIconError,
 	)
+}
+
+// Notify 通过活动系统托盘弹出原生气泡提醒（无活动托盘时静默忽略）
+func Notify(title, message string, isError bool) {
+	trayInstancesMu.Lock()
+	var targets []*winTray
+	for _, t := range trayInstances {
+		if t != nil && t.nidAdded.Load() && !t.closing.Load() {
+			targets = append(targets, t)
+		}
+	}
+	trayInstancesMu.Unlock()
+
+	for _, t := range targets {
+		nid := t.nid
+		nid.uFlags = nifInfo
+		nid.dwInfoFlags = niifInfo
+		if isError {
+			nid.dwInfoFlags = niifError
+		}
+		copy(nid.szInfoTitle[:], truncateUTF16(title, len(nid.szInfoTitle)-1))
+		copy(nid.szInfo[:], truncateUTF16(message, len(nid.szInfo)-1))
+		_, _, _ = procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+	}
 }
 
 // Run 启动 Windows 原生系统托盘消息循环，直到用户退出或 ctx 取消
@@ -285,18 +315,18 @@ func Run(ctx context.Context, opts Options) error {
 func (t *winTray) addIcon() bool {
 	r, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&t.nid)))
 	if r != 0 {
-		t.nidAdded = true
+		t.nidAdded.Store(true)
 		return true
 	}
 	return false
 }
 
 func (t *winTray) removeIcon() {
-	if !t.nidAdded {
+	if !t.nidAdded.Load() {
 		return
 	}
 	_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&t.nid)))
-	t.nidAdded = false
+	t.nidAdded.Store(false)
 }
 
 func (t *winTray) triggerOpen(debounce bool) {
@@ -314,7 +344,7 @@ func (t *winTray) triggerOpen(debounce bool) {
 }
 
 func (t *winTray) triggerQuit() {
-	t.closing = true
+	t.closing.Store(true)
 	t.removeIcon()
 	t.quitOnce.Do(func() {
 		if t.opts.OnQuit != nil {
@@ -366,7 +396,7 @@ func (t *winTray) showContextMenu() {
 
 	switch cmd {
 	case cmdOpenID:
-		if !t.closing {
+		if !t.closing.Load() {
 			t.triggerOpen(false)
 		}
 	case cmdQuitID:

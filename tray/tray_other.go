@@ -10,6 +10,9 @@ func Available() bool { return false }
 // ShowError 非 Windows 平台占位实现
 func ShowError(_, _ string) {}
 
+// Notify 非 Windows 平台占位实现
+func Notify(_, _ string, _ bool) {}
+
 // HideStandaloneConsole 非 Windows 平台占位实现
 func HideStandaloneConsole() {}
 

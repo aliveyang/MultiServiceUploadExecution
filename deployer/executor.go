@@ -346,9 +346,10 @@ func expandLocalPath(p string) string {
 	return trimmed
 }
 
-// SSHClient 封装 SSH 连接客户端
+// SSHClient 封装 SSH 连接客户端（支持跳板机父连接生命周期联动）
 type SSHClient struct {
 	client        *ssh.Client
+	parent        *SSHClient
 	server        config.ServerConfig
 	log           *logger.ServiceLogger
 	fingerprint   string
@@ -356,10 +357,17 @@ type SSHClient struct {
 	closeOnce     sync.Once
 }
 
-// NewSSHClientContext 建立 SSH 连接，支持私钥/密码认证、KeyboardInteractive、SHA256 主机指纹强校验与 Context 中断
+// NewSSHClientContext 建立 SSH 连接，支持跳板机链、私钥/密码认证、KeyboardInteractive、SHA256 主机指纹强校验与 Context 中断
 func NewSSHClientContext(ctx context.Context, server config.ServerConfig, log *logger.ServiceLogger) (*SSHClient, error) {
+	return dialSSHClient(ctx, server, log, 0)
+}
+
+func dialSSHClient(ctx context.Context, server config.ServerConfig, log *logger.ServiceLogger, depth int) (*SSHClient, error) {
 	if log == nil {
 		log = logger.NewServiceLogger("SSH", 0)
+	}
+	if depth > 3 {
+		return nil, fmt.Errorf("跳板机链路不能超过 3 跳")
 	}
 	authMethods := make([]ssh.AuthMethod, 0, 3)
 	authType := strings.ToLower(strings.TrimSpace(server.AuthType))
@@ -431,12 +439,32 @@ func NewSSHClientContext(ctx context.Context, server config.ServerConfig, log *l
 		port = 22
 	}
 	addr := net.JoinHostPort(server.Host, fmt.Sprintf("%d", port))
-	log.Info("正在连接 SSH %s@%s ...", server.Username, addr)
 
-	d := net.Dialer{Timeout: timeout}
-	conn, err := d.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return nil, fmt.Errorf("连接服务器 %s 失败: %w", addr, err)
+	var parent *SSHClient
+	var conn net.Conn
+	var err error
+	if server.JumpServer != nil {
+		log.Info("正在通过跳板机 %s (%s) 连接 %s@%s ...", server.JumpServer.Name, server.JumpServer.Host, server.Username, addr)
+		parent, err = dialSSHClient(ctx, *server.JumpServer, log, depth+1)
+		if err != nil {
+			return nil, fmt.Errorf("连接跳板机 %s 失败: %w", server.JumpServer.Host, err)
+		}
+		dCtx, dCancel := context.WithTimeout(ctx, timeout)
+		conn, err = dialWithContext(dCtx, func() (net.Conn, error) {
+			return parent.Dial("tcp", addr)
+		})
+		dCancel()
+		if err != nil {
+			_ = parent.Close()
+			return nil, fmt.Errorf("经由跳板机连接 %s 失败: %w", addr, err)
+		}
+	} else {
+		log.Info("正在连接 SSH %s@%s ...", server.Username, addr)
+		d := net.Dialer{Timeout: timeout}
+		conn, err = d.DialContext(ctx, "tcp", addr)
+		if err != nil {
+			return nil, fmt.Errorf("连接服务器 %s 失败: %w", addr, err)
+		}
 	}
 
 	// 为 SSH 握手设置总超时与 Context 取消监听，避免握手卡死无法中止
@@ -448,6 +476,9 @@ func NewSSHClientContext(ctx context.Context, server config.ServerConfig, log *l
 	stopHandshakeWatch()
 	if err != nil {
 		_ = conn.Close()
+		if parent != nil {
+			_ = parent.Close()
+		}
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("SSH 连接被中止 (%s): %w", addr, ctx.Err())
 		}
@@ -455,6 +486,9 @@ func NewSSHClientContext(ctx context.Context, server config.ServerConfig, log *l
 	}
 	if err := ctx.Err(); err != nil {
 		_ = ncc.Close()
+		if parent != nil {
+			_ = parent.Close()
+		}
 		return nil, fmt.Errorf("SSH 连接被中止 (%s): %w", addr, err)
 	}
 	_ = conn.SetDeadline(time.Time{})
@@ -462,6 +496,7 @@ func NewSSHClientContext(ctx context.Context, server config.ServerConfig, log *l
 
 	sc := &SSHClient{
 		client:        client,
+		parent:        parent,
 		server:        server,
 		log:           log,
 		fingerprint:   peerFingerprint,
@@ -525,7 +560,7 @@ func (s *SSHClient) Dial(network, addr string) (net.Conn, error) {
 	return s.client.Dial(network, addr)
 }
 
-// Close 关闭 SSH 连接并停止 KeepAlive 心跳协程
+// Close 关闭 SSH 连接并停止 KeepAlive 心跳协程（含关联跳板机）
 func (s *SSHClient) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
@@ -534,6 +569,11 @@ func (s *SSHClient) Close() error {
 		}
 		if s.client != nil {
 			err = s.client.Close()
+		}
+		if s.parent != nil {
+			if pErr := s.parent.Close(); err == nil {
+				err = pErr
+			}
 		}
 	})
 	return err
@@ -659,6 +699,59 @@ func (s *SSHClient) executeRemoteProbeQuiet(ctx context.Context, command string)
 	defer stopWatch()
 
 	return session.Run(normalizeRemoteCommand(command))
+}
+
+// ExecuteRemoteCapture 静默执行远端轻量命令并采集标准输出（受 64KB 限制与 Context 中止约束）
+func (s *SSHClient) ExecuteRemoteCapture(ctx context.Context, command string) (string, error) {
+	if s == nil || s.client == nil {
+		return "", fmt.Errorf("SSH 连接尚未初始化")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	session, err := s.client.NewSession()
+	if err != nil {
+		return "", err
+	}
+	defer session.Close()
+
+	var outBuf bytes.Buffer
+	var errBuf bytes.Buffer
+	session.Stdout = &limitedWriter{buf: &outBuf, max: 64 * 1024}
+	session.Stderr = &limitedWriter{buf: &errBuf, max: 16 * 1024}
+
+	stopWatch := context.AfterFunc(ctx, func() {
+		_ = session.Signal(ssh.SIGINT)
+		_ = session.Close()
+	})
+	defer stopWatch()
+
+	runErr := session.Run(normalizeRemoteCommand(command))
+	if runErr != nil {
+		errTxt := strings.TrimSpace(decodeConsoleBytes(errBuf.Bytes()))
+		if errTxt != "" {
+			return decodeConsoleBytes(outBuf.Bytes()), fmt.Errorf("%w: %s", runErr, errTxt)
+		}
+		return decodeConsoleBytes(outBuf.Bytes()), runErr
+	}
+	return decodeConsoleBytes(outBuf.Bytes()), nil
+}
+
+type limitedWriter struct {
+	buf *bytes.Buffer
+	max int
+}
+
+func (w *limitedWriter) Write(p []byte) (int, error) {
+	if w.buf.Len() < w.max {
+		remain := w.max - w.buf.Len()
+		if len(p) <= remain {
+			w.buf.Write(p)
+		} else {
+			w.buf.Write(p[:remain])
+		}
+	}
+	return len(p), nil
 }
 
 const maxLineChunk = 4 * 1024 * 1024

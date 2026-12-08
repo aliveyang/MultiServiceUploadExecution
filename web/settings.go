@@ -18,6 +18,8 @@ type settingsView struct {
 	AutoOpenBrowser   bool   `json:"autoOpenBrowser"`
 	ListenAddrDefault string `json:"listenAddrDefault"`
 	Theme             string `json:"theme"`
+	WorkspaceRoot     string `json:"workspaceRoot"`
+	DesktopNotify     bool   `json:"desktopNotify"`
 }
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
@@ -58,6 +60,8 @@ func (s *Server) writeSettingsView(w http.ResponseWriter) {
 		AutoOpenBrowser:   st.AutoOpenBrowser == nil || *st.AutoOpenBrowser,
 		ListenAddrDefault: config.DefaultListenAddr,
 		Theme:             st.Theme,
+		WorkspaceRoot:     strings.TrimSpace(st.WorkspaceRoot),
+		DesktopNotify:     st.EffectiveDesktopNotify(),
 	}
 	if view.MaxWorkers <= 0 {
 		view.MaxWorkers = config.DefaultMaxWorkers
@@ -69,11 +73,32 @@ func (s *Server) writeSettingsView(w http.ResponseWriter) {
 	writeJSON(w, http.StatusOK, view)
 }
 
+type saveSettingsRequest struct {
+	MaxWorkers      int     `json:"maxWorkers,omitempty"`
+	MaxPerServer    *int    `json:"maxPerServer,omitempty"`
+	ListenAddr      string  `json:"listenAddr,omitempty"`
+	AutoOpenBrowser *bool   `json:"autoOpen,omitempty"`
+	Theme           string  `json:"theme,omitempty"`
+	WorkspaceRoot   *string `json:"workspaceRoot,omitempty"`
+	DesktopNotify   *bool   `json:"desktopNotify,omitempty"`
+}
+
 func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
-	var req config.Settings
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	var rawReq saveSettingsRequest
+	if err := json.NewDecoder(r.Body).Decode(&rawReq); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "设置 JSON 解析失败")
 		return
+	}
+	req := config.Settings{
+		MaxWorkers:      rawReq.MaxWorkers,
+		MaxPerServer:    rawReq.MaxPerServer,
+		ListenAddr:      rawReq.ListenAddr,
+		AutoOpenBrowser: rawReq.AutoOpenBrowser,
+		Theme:           rawReq.Theme,
+		DesktopNotify:   rawReq.DesktopNotify,
+	}
+	if rawReq.WorkspaceRoot != nil {
+		req.WorkspaceRoot = strings.TrimSpace(*rawReq.WorkspaceRoot)
 	}
 	if err := req.Validate(); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -93,6 +118,13 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Theme == "" {
 		req.Theme = s.settings.Theme
+	}
+	if rawReq.WorkspaceRoot == nil {
+		req.WorkspaceRoot = s.settings.WorkspaceRoot
+	}
+	if req.DesktopNotify == nil && s.settings.DesktopNotify != nil {
+		v := *s.settings.DesktopNotify
+		req.DesktopNotify = &v
 	}
 	toSave := req
 	if err := config.SaveSettings(s.workspaceDir, &toSave); err != nil {

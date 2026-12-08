@@ -13,6 +13,10 @@ function renderServersView(root) {
       : `<span class="badge badge-ok">${s.authType === 'key' || s.privateKeyPath ? '私钥认证' : '密码认证'}${s.hostKeyFingerprint ? ' · 已锁指纹' : ''}</span>`;
 
     const latBadge = s._lastLatencyMs != null ? `<span class="badge badge-ok num">${s._lastLatencyMs}ms</span>` : '';
+    const diskBadge = s._diskUsage ? `<span class="badge num">磁盘 ${esc(s._diskUsage)}</span>` : '';
+    const errBadge = s._lastProbeError ? `<span class="badge badge-danger" title="${esc(s._lastProbeError)}">巡检异常</span>` : '';
+    const jumpSrv = s.jumpServerId ? servers.find(x => x.id === s.jumpServerId) : null;
+    const jumpBadge = jumpSrv ? `<span class="badge badge-primary">经跳板: ${esc(jumpSrv.name)}</span>` : '';
 
     return `
       <div class="card srv-card">
@@ -21,12 +25,16 @@ function renderServersView(root) {
             <div style="font-size:15px;font-weight:600">${esc(s.name)}</div>
             <div class="mono field-hint num" style="margin-top:2px">${esc(s.username)}@${esc(s.host)}:${s.port || 22}</div>
           </div>
-          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end">
             ${latBadge}
+            ${diskBadge}
+            ${errBadge}
+            ${jumpBadge}
             ${authBadge}
           </div>
         </div>
         <div class="field-hint">${refs.length ? '关联任务：' + esc(refs.join('、')) : '尚未绑定到任何发布任务'}</div>
+        ${s._osInfo ? `<div class="field-hint mono">${esc(s._osInfo)}${s._diskAvail ? ` · 根分区可用 ${esc(s._diskAvail)}` : ''}</div>` : ''}
         ${s.note ? `<div class="field-hint">${esc(s.note)}</div>` : ''}
         <div class="srv-card-ft">
           <button class="btn btn-sm" data-srv-test="${esc(s.id)}">测试连通</button>
@@ -46,6 +54,7 @@ function renderServersView(root) {
           <div class="page-sub">内网服务器统一录入，发布任务按需勾选复用，告别重复填写 IP 和密码</div>
         </div>
         <div class="page-actions">
+          ${servers.length ? `<button class="btn" id="testAllServersBtn">${IC.refresh} 一键全部测通</button>` : ''}
           <button class="btn btn-primary" id="newServerBtn">${IC.plus} 添加服务器</button>
         </div>
       </div>
@@ -62,6 +71,45 @@ function renderServersView(root) {
   document.getElementById('newServerBtn').onclick = bindAdd;
   const emptyBtn = document.getElementById('emptyNewSrvBtn');
   if (emptyBtn) emptyBtn.onclick = bindAdd;
+
+  const testAllBtn = document.getElementById('testAllServersBtn');
+  if (testAllBtn) {
+    testAllBtn.onclick = async () => {
+      testAllBtn.disabled = true;
+      testAllBtn.textContent = '巡检中…';
+      try {
+        const res = await API.testAllServers(state.activeEnv);
+        const list = (res && res.results) || [];
+        let okCnt = 0, fpAdded = false;
+        list.forEach(item => {
+          const srv = servers.find(x => x.id === item.serverId);
+          if (!srv) return;
+          if (item.ok) {
+            okCnt++;
+            srv._lastLatencyMs = item.latencyMs;
+            srv._osInfo = item.osInfo || '';
+            srv._diskUsage = item.diskUsage || '';
+            srv._diskAvail = item.diskAvail || '';
+            srv._lastProbeError = '';
+            if (item.fingerprint && !srv.hostKeyFingerprint) {
+              srv.hostKeyFingerprint = item.fingerprint;
+              fpAdded = true;
+            }
+          } else {
+            srv._lastProbeError = item.error || '连接失败';
+          }
+        });
+        if (fpAdded) scheduleAutoSave();
+        toast(`巡检完成：${okCnt}/${list.length} 台服务器连通正常`, okCnt === list.length ? 'ok' : 'err');
+        renderCurrentView();
+      } catch (e) {
+        toast('批量测通失败：' + e.message, 'err');
+      } finally {
+        testAllBtn.disabled = false;
+        testAllBtn.innerHTML = `${IC.refresh} 一键全部测通`;
+      }
+    };
+  }
 
   root.querySelectorAll('[data-srv-edit]').forEach(el => {
     el.onclick = () => {
@@ -80,6 +128,10 @@ function renderServersView(root) {
         const res = await API.testServer(srv, state.activeEnv);
         if (res.ok) {
           srv._lastLatencyMs = res.latencyMs;
+          srv._osInfo = res.osInfo || '';
+          srv._diskUsage = res.diskUsage || '';
+          srv._diskAvail = res.diskAvail || '';
+          srv._lastProbeError = '';
           toast(`连通成功（延迟 ${res.latencyMs}ms）`, 'ok');
           if (res.fingerprint && !srv.hostKeyFingerprint) {
             srv.hostKeyFingerprint = res.fingerprint;
@@ -105,6 +157,9 @@ function renderServersView(root) {
       const ok = await confirmDialog('移除服务器', `确定移除服务器「${srv.name} (${srv.host})」吗？`, '确认移除', true);
       if (!ok) return;
       state.config.servers = servers.filter(x => x.id !== srv.id);
+      state.config.servers.forEach(x => {
+        if (x.jumpServerId === srv.id) x.jumpServerId = '';
+      });
       (state.config.tasks || []).forEach(t => {
         t.serverIds = (t.serverIds || []).filter(id => id !== srv.id);
       });
@@ -190,15 +245,27 @@ function openServerDrawer(existing) {
          </div>
        </div>
        <details class="step-adv">
-         <summary>高级安全选项（主机指纹校验、连接超时）</summary>
-         <div class="grid-2" style="margin-top:10px">
+         <summary>高级安全选项（SSH 跳板机、主机指纹校验、连接超时）</summary>
+         <div style="display:flex;flex-direction:column;gap:10px;margin-top:10px">
            <div class="field">
-             <label>SHA256 主机指纹（可选，测通可自动获取）</label>
-             <input class="input mono" id="sdFp" value="${esc(srv.hostKeyFingerprint || '')}" placeholder="SHA256:...">
+             <label>SSH 跳板机（可选，先连接跳板机再转发到目标机）</label>
+             <select class="select" id="sdJump">
+               <option value="">直连目标服务器（不使用跳板机）</option>
+               ${((state.config && state.config.servers) || [])
+                 .filter(x => x.id !== srv.id)
+                 .map(x => `<option value="${esc(x.id)}"${srv.jumpServerId === x.id ? ' selected' : ''}>${esc(x.name)} (${esc(x.host)})</option>`)
+                 .join('')}
+             </select>
            </div>
-           <div class="field">
-             <label>连接超时（秒）</label>
-             <input class="input" id="sdTimeout" type="number" value="${srv.connectTimeout || 15}">
+           <div class="grid-2">
+             <div class="field">
+               <label>SHA256 主机指纹（可选，测通可自动获取）</label>
+               <input class="input mono" id="sdFp" value="${esc(srv.hostKeyFingerprint || '')}" placeholder="SHA256:...">
+             </div>
+             <div class="field">
+               <label>连接超时（秒）</label>
+               <input class="input" id="sdTimeout" type="number" value="${srv.connectTimeout || 15}">
+             </div>
            </div>
          </div>
        </details>
@@ -247,6 +314,7 @@ function openServerDrawer(existing) {
       password: pwdVal,
       privateKeyPath: isKey ? document.getElementById('sdKeyPath').value.trim() : '',
       passphrase: ppVal,
+      jumpServerId: (document.getElementById('sdJump') && document.getElementById('sdJump').value) || '',
       hostKeyFingerprint: document.getElementById('sdFp').value.trim(),
       connectTimeout: parseInt(document.getElementById('sdTimeout').value, 10) || 15
     };
@@ -285,7 +353,7 @@ function openServerDrawer(existing) {
   const isDrawerAlive = () => !drawerEl.hidden && document.body.contains(envPanel);
 
   const buildConnSignature = s => [
-    s.host, s.port, s.username, s.authType, s.privateKeyPath, s.password, s.passphrase, s.hostKeyFingerprint
+    s.host, s.port, s.username, s.authType, s.privateKeyPath, s.password, s.passphrase, s.hostKeyFingerprint, s.jumpServerId || ''
   ].join('\0');
 
   const hasValidConnFields = s => Boolean(s.host && s.username && (s.password || s.privateKeyPath));
@@ -926,7 +994,8 @@ function openServerDrawer(existing) {
         if (r.fingerprint && fpInp && !fpInp.value.trim()) {
           fpInp.value = r.fingerprint;
         }
-        liveResEl.innerHTML = `<span class="badge badge-ok">连接成功 · 延迟 ${r.latencyMs}ms · 指纹已获取</span>`;
+        const extra = [r.osInfo, r.diskUsage ? `磁盘 ${r.diskUsage} (可用 ${r.diskAvail})` : ''].filter(Boolean).join(' · ');
+        liveResEl.innerHTML = `<span class="badge badge-ok">连接成功 · 延迟 ${r.latencyMs}ms · 指纹已获取${extra ? ' · ' + esc(extra) : ''}</span>`;
       } else {
         liveResEl.innerHTML = `<span class="badge badge-danger">失败：${esc(r.error)}</span>`;
       }

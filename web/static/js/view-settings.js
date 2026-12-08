@@ -1,9 +1,11 @@
 'use strict';
 
 function renderSettingsView(root) {
-  const st = state.settings || { maxWorkers: 10, maxPerServer: 1, listenAddr: '127.0.0.1:8080', autoOpenBrowser: true, listenAddrDefault: '127.0.0.1:8080' };
+  const st = state.settings || { maxWorkers: 10, maxPerServer: 1, listenAddr: '127.0.0.1:8080', autoOpenBrowser: true, listenAddrDefault: '127.0.0.1:8080', workspaceRoot: '', desktopNotify: true };
   const envs = state.envs || [];
   const curMaxPerServer = st.maxPerServer != null ? st.maxPerServer : 1;
+  const varsObj = (state.config && state.config.variables) || {};
+  const varKeys = Object.keys(varsObj).sort();
 
   root.innerHTML = `
     <div class="page">
@@ -46,13 +48,38 @@ function renderSettingsView(root) {
       </div>
 
       <div class="card" style="padding:18px;display:flex;flex-direction:column;gap:12px">
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
+          <div>
+            <strong style="font-size:15px">环境变量表（${'${KEY}'} 占位符）</strong>
+            <div class="field-hint">可在当前环境的命令、上传路径和健康检查地址中使用 ${'${KEY}'}，发布时自动替换为对应值</div>
+          </div>
+          <div style="display:flex;gap:6px;align-items:center">
+            <input class="input mono" id="evNewKey" style="height:30px;width:140px" placeholder="变量名 如 PROFILE">
+            <input class="input mono" id="evNewVal" style="height:30px;width:170px" placeholder="变量值 如 prod">
+            <button class="btn btn-sm btn-primary" id="evAddBtn">${IC.plus} 添加</button>
+          </div>
+        </div>
+        <div class="vars-table" id="evVarsTable">
+          ${varKeys.length
+            ? varKeys.map(k => `
+                <div class="vars-row">
+                  <input class="input mono" value="${esc(k)}" disabled>
+                  <input class="input mono" data-ev-val="${esc(k)}" value="${esc(varsObj[k])}">
+                  <button class="btn btn-ghost btn-sm" data-ev-del="${esc(k)}" title="删除">${IC.trash}</button>
+                </div>`).join('')
+            : '<div class="field-hint">暂无自定义环境变量，内置可用变量：${ENV_NAME}、${SERVER_HOST}、${SERVER_NAME}、${TASK_NAME}、${RUN_ID}</div>'}
+        </div>
+      </div>
+
+      <div class="card" style="padding:18px;display:flex;flex-direction:column;gap:12px">
         <div>
           <strong style="font-size:15px">配置分享与导入导出（安全脱敏）</strong>
           <div class="field-hint">导出时自动清空所有密码与私钥口令，可放心发给同事复用项目与步骤编排</div>
         </div>
         <div style="display:flex;gap:10px;flex-wrap:wrap">
           <button class="btn" id="stExportBtn">导出当前环境（已脱敏）</button>
-          <button class="btn" id="stImportBtn">导入 JSON 覆盖当前环境</button>
+          <button class="btn" id="stImportMergeBtn">增量合并导入（保留本机服务器与目录）</button>
+          <button class="btn" id="stImportBtn">覆盖导入 JSON</button>
         </div>
       </div>
 
@@ -69,12 +96,24 @@ function renderSettingsView(root) {
           </div>
         </div>
         <div class="field">
+          <label>本机项目根目录（不随配置导出；任务填写相对路径时自动以此目录为起点）</label>
+          <div style="display:flex;gap:8px">
+            <input class="input mono" id="stWorkspaceRoot" value="${esc(st.workspaceRoot || '')}" placeholder="例如 D:\\code\\company-repos">
+            <button class="btn" type="button" id="stPickWsRootBtn">浏览</button>
+          </div>
+        </div>
+        <div class="field">
           <label>本地监听地址（仅限本地回环，修改后重启生效，默认 127.0.0.1:8080）</label>
           <input class="input mono" id="stListenAddr" value="${esc(st.listenAddrSetting || st.listenAddr || '127.0.0.1:8080')}">
         </div>
-        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
-          <input type="checkbox" id="stAutoOpen" ${st.autoOpenBrowser ? 'checked' : ''}> 启动时自动打开浏览器
-        </label>
+        <div style="display:flex;gap:20px;flex-wrap:wrap;font-size:13px">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+            <input type="checkbox" id="stAutoOpen" ${st.autoOpenBrowser ? 'checked' : ''}> 启动时自动打开浏览器
+          </label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+            <input type="checkbox" id="stDesktopNotify" ${st.desktopNotify !== false ? 'checked' : ''}> 发布完成/失败时发送桌面提醒
+          </label>
+        </div>
         <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
           <button class="btn btn-primary" id="stSaveBtn">保存运行参数</button>
           ${st.listenAddrRestart ? '<span class="badge badge-warn">监听地址已修改，重启发布台后生效</span>' : ''}
@@ -147,7 +186,44 @@ function renderSettingsView(root) {
     } catch (e) { toast('导出失败：' + e.message, 'err'); }
   };
 
-  document.getElementById('stImportBtn').onclick = () => {
+  document.getElementById('evAddBtn').onclick = () => {
+    const k = document.getElementById('evNewKey').value.trim();
+    const v = document.getElementById('evNewVal').value;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) {
+      toast('变量名仅支持字母、数字与下划线，且不能以数字开头', 'err');
+      return;
+    }
+    if (!state.config) return;
+    state.config.variables = state.config.variables || {};
+    state.config.variables[k] = v;
+    scheduleAutoSave();
+    renderCurrentView();
+  };
+  root.querySelectorAll('[data-ev-val]').forEach(inp => {
+    inp.oninput = () => {
+      if (!state.config || !state.config.variables) return;
+      state.config.variables[inp.dataset.evVal] = inp.value;
+      scheduleAutoSave();
+    };
+  });
+  root.querySelectorAll('[data-ev-del]').forEach(btn => {
+    btn.onclick = () => {
+      if (!state.config || !state.config.variables) return;
+      delete state.config.variables[btn.dataset.evDel];
+      scheduleAutoSave();
+      renderCurrentView();
+    };
+  });
+
+  const pickWsBtn = document.getElementById('stPickWsRootBtn');
+  if (pickWsBtn && typeof pickFolderWithButton === 'function') {
+    pickWsBtn.onclick = () => pickFolderWithButton(pickWsBtn, p => {
+      const inp = document.getElementById('stWorkspaceRoot');
+      if (inp) inp.value = p;
+    });
+  }
+
+  const triggerImport = mode => {
     const inp = document.createElement('input');
     inp.type = 'file';
     inp.accept = '.json,application/json';
@@ -158,18 +234,23 @@ function renderSettingsView(root) {
       reader.onload = async () => {
         try {
           const parsed = JSON.parse(String(reader.result || '{}'));
-          const ok = await confirmDialog('导入确认', `确定将「${f.name}」导入并覆盖当前环境（未包含的密码需稍后补填）？`, '确认导入', false);
+          const msg = mode === 'merge'
+            ? `确定将「${f.name}」增量合并导入当前环境吗？（保留现有服务器池与本地目录）`
+            : `确定将「${f.name}」覆盖导入当前环境（未包含的密码需稍后补填）？`;
+          const ok = await confirmDialog('导入确认', msg, '确认导入', false);
           if (!ok) return;
           await flushAutoSave();
-          state.config = await API.importEnv(parsed, state.activeEnv);
+          state.config = await API.importEnv(parsed, state.activeEnv, mode);
           await reloadEnvListAndConfig();
-          toast('配置导入成功，如需补填密码请前往服务器池', 'ok');
+          toast(mode === 'merge' ? '已增量合并配置' : '配置导入成功，如需补填密码请前往服务器池', 'ok');
         } catch (e) { toast('导入失败：' + e.message, 'err'); }
       };
       reader.readAsText(f);
     };
     inp.click();
   };
+  document.getElementById('stImportBtn').onclick = () => triggerImport('replace');
+  document.getElementById('stImportMergeBtn').onclick = () => triggerImport('merge');
 
   document.getElementById('stSaveBtn').onclick = async () => {
     try {
@@ -180,7 +261,9 @@ function renderSettingsView(root) {
         maxPerServer,
         listenAddr: document.getElementById('stListenAddr').value.trim(),
         autoOpen: document.getElementById('stAutoOpen').checked,
-        theme: state.theme
+        theme: state.theme,
+        workspaceRoot: document.getElementById('stWorkspaceRoot').value.trim(),
+        desktopNotify: document.getElementById('stDesktopNotify').checked
       });
       state.settings = await API.settings();
       renderCurrentView();

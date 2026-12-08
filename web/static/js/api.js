@@ -33,9 +33,16 @@ const API = {
   getEnv: env => API.req('GET', '/api/env' + (env ? '?env=' + encodeURIComponent(env) : '')),
   saveEnv: (cfg, env) => API.req('PUT', '/api/env' + (env ? '?env=' + encodeURIComponent(env) : ''), cfg),
   exportEnv: env => API.req('GET', '/api/env/export' + (env ? '?env=' + encodeURIComponent(env) : '')),
-  importEnv: (cfg, env) => API.req('POST', '/api/env/import' + (env ? '?env=' + encodeURIComponent(env) : ''), cfg),
+  importEnv: (cfg, env, mode) => {
+    const qs = [];
+    if (env) qs.push('env=' + encodeURIComponent(env));
+    if (mode) qs.push('mode=' + encodeURIComponent(mode));
+    return API.req('POST', '/api/env/import' + (qs.length ? '?' + qs.join('&') : ''), cfg);
+  },
+  syncTasks: (payload, env) => API.req('POST', '/api/env/sync-tasks' + (env ? '?env=' + encodeURIComponent(env) : ''), payload),
 
   testServer: (server, env) => API.req('POST', '/api/servers/test' + (env ? '?env=' + encodeURIComponent(env) : ''), { server }),
+  testAllServers: env => API.req('POST', '/api/servers/test-all' + (env ? '?env=' + encodeURIComponent(env) : ''), {}),
   listServerEnv: (server, env) => API.req('POST', '/api/servers/env/list' + (env ? '?env=' + encodeURIComponent(env) : ''), { server }),
   applyServerEnv: (payload, env) => API.req('POST', '/api/servers/env/apply' + (env ? '?env=' + encodeURIComponent(env) : ''), payload),
 
@@ -47,11 +54,21 @@ const API = {
 
   deploy: payload => API.req('POST', '/api/deploy', payload),
   retryDeploy: payload => API.req('POST', '/api/deploy/retry', payload),
+  rollbackDeploy: payload => API.req('POST', '/api/deploy/rollback', payload),
+  preflightDeploy: payload => API.req('POST', '/api/deploy/preflight', payload),
+  canaryContinue: () => API.req('POST', '/api/deploy/canary/continue', {}),
   cancelDeploy: () => API.req('POST', '/api/deploy/cancel', {}),
   currentDeploy: () => API.req('GET', '/api/deploy/current'),
 
-  history: env => API.req('GET', '/api/history' + (env ? '?env=' + encodeURIComponent(env) : '')),
+  history: (env, params) => {
+    const qs = [];
+    if (env) qs.push('env=' + encodeURIComponent(env));
+    if (params && params.status) qs.push('status=' + encodeURIComponent(params.status));
+    if (params && params.q) qs.push('q=' + encodeURIComponent(params.q));
+    return API.req('GET', '/api/history' + (qs.length ? '?' + qs.join('&') : ''));
+  },
   historyDetail: (id, env) => API.req('GET', '/api/history/' + encodeURIComponent(id) + (env ? '?env=' + encodeURIComponent(env) : '')),
+  historyExportUrl: (id, env) => '/api/history/' + encodeURIComponent(id) + '/export' + (env ? '?env=' + encodeURIComponent(env) : ''),
 
   settings: () => API.req('GET', '/api/settings'),
   saveSettings: st => API.req('POST', '/api/settings', st)
@@ -73,12 +90,17 @@ const state = {
   run: null,
   runLogs: {},        // nodeKey -> StepLogPayload[]
   runProgress: {},    // nodeKey:stepId -> StepProgressPayload
+  runTruncated: {},   // nodeKey -> true
   viewingHistory: false,
   selectedNodeKey: '__all__',
   selectedStepId: '',
   logFilter: 'all', // all | error
   logQuery: '',
   taskQuery: '',
+  taskCategoryFilter: '',
+  taskTagFilter: '',
+  historyStatusFilter: '',
+  historyQuery: '',
   es: null,
   esConnected: false
 };
@@ -100,6 +122,9 @@ function setSaveStatus(status) {
 function mergeSavedConfigInPlace(saved) {
   if (!state.config || !saved) return;
   state.config.meta = saved.meta;
+  if (saved.variables !== undefined) {
+    state.config.variables = saved.variables || {};
+  }
   if (Array.isArray(saved.servers) && Array.isArray(state.config.servers)) {
     const savedMap = new Map(saved.servers.map(s => [s.id, s]));
     state.config.servers.forEach(localSrv => {

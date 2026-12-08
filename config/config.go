@@ -25,12 +25,27 @@ const (
 	EnvLevelProd = "prod"
 )
 
-// 积木步骤类型常量（仅 4 种直觉积木）
+// 积木步骤类型常量（仅 4 种直觉积木 + 引擎内部回滚恢复步骤）
 const (
-	StepLocalCmd    = "local_cmd"
-	StepUpload      = "upload"
-	StepRemoteCmd   = "remote_cmd"
-	StepHealthCheck = "health_check"
+	StepLocalCmd        = "local_cmd"
+	StepUpload          = "upload"
+	StepRemoteCmd       = "remote_cmd"
+	StepHealthCheck     = "health_check"
+	StepRollbackRestore = "rollback_restore"
+)
+
+// 多机发布策略常量
+const (
+	StrategyParallel = "parallel"
+	StrategyRolling  = "rolling"
+	StrategyCanary   = "canary"
+)
+
+// 文件传输模式常量
+const (
+	TransferSFTP        = "sftp"
+	TransferArchive     = "archive"
+	TransferIncremental = "incremental"
 )
 
 // 任务分类常量
@@ -51,18 +66,20 @@ type EnvMeta struct {
 
 // ServerConfig 统一服务器池条目
 type ServerConfig struct {
-	ID                 string `json:"id"`
-	Name               string `json:"name"`
-	Host               string `json:"host"`
-	Port               int    `json:"port"`
-	Username           string `json:"username"`
-	AuthType           string `json:"authType,omitempty"` // password | key
-	Password           string `json:"password,omitempty"`
-	PrivateKeyPath     string `json:"privateKeyPath,omitempty"`
-	Passphrase         string `json:"passphrase,omitempty"`
-	ConnectTimeout     int    `json:"connectTimeout,omitempty"`     // 秒，默认 15
-	HostKeyFingerprint string `json:"hostKeyFingerprint,omitempty"` // 可选 SHA256:...
-	Note               string `json:"note,omitempty"`
+	ID                 string        `json:"id"`
+	Name               string        `json:"name"`
+	Host               string        `json:"host"`
+	Port               int           `json:"port"`
+	Username           string        `json:"username"`
+	AuthType           string        `json:"authType,omitempty"` // password | key
+	Password           string        `json:"password,omitempty"`
+	PrivateKeyPath     string        `json:"privateKeyPath,omitempty"`
+	Passphrase         string        `json:"passphrase,omitempty"`
+	ConnectTimeout     int           `json:"connectTimeout,omitempty"`     // 秒，默认 15
+	HostKeyFingerprint string        `json:"hostKeyFingerprint,omitempty"` // 可选 SHA256:...
+	JumpServerID       string        `json:"jumpServerId,omitempty"`       // 可选跳板机服务器 ID
+	Note               string        `json:"note,omitempty"`
+	JumpServer         *ServerConfig `json:"-"` // 运行时展开后的跳板机配置链（不持久化）
 }
 
 // StepConfig 自由积木步骤定义
@@ -78,11 +95,14 @@ type StepConfig struct {
 	RunOnce *bool  `json:"runOnce,omitempty"` // local_cmd 多服务器时是否只在本机执行一次（默认 true）
 
 	// upload 字段
-	LocalPath    string   `json:"localPath,omitempty"`
-	RemotePath   string   `json:"remotePath,omitempty"`
-	Exclude      []string `json:"exclude,omitempty"`
-	CleanRemote  bool     `json:"cleanRemote,omitempty"`
-	BackupRemote bool     `json:"backupRemote,omitempty"`
+	LocalPath          string   `json:"localPath,omitempty"`
+	RemotePath         string   `json:"remotePath,omitempty"`
+	Exclude            []string `json:"exclude,omitempty"`
+	CleanRemote        bool     `json:"cleanRemote,omitempty"`
+	BackupRemote       bool     `json:"backupRemote,omitempty"`
+	BackupKeep         int      `json:"backupKeep,omitempty"`   // 保留最近 N 份备份（0 表示不自动清理）
+	TransferMode       string   `json:"transferMode,omitempty"` // sftp | archive | incremental
+	RollbackBackupPath string   `json:"-"`                      // 内部回滚步骤使用的远端备份路径
 
 	// remote_cmd 失败兜底与环境加载配置
 	OnFailCommand string `json:"onFailCommand,omitempty"`
@@ -113,13 +133,15 @@ func (s *StepConfig) IsLoadProfile() bool {
 
 // TaskConfig 发布任务（可绑定多台目标服务器，包含有序积木步骤流）
 type TaskConfig struct {
-	ID          string       `json:"id"`
-	Name        string       `json:"name"`
-	Description string       `json:"description,omitempty"`
-	Category    string       `json:"category,omitempty"` // java | web | docker | script
-	WorkDir     string       `json:"workDir,omitempty"`  // 任务默认本地工作目录
-	ServerIDs   []string     `json:"serverIds"`
-	Steps       []StepConfig `json:"steps"`
+	ID             string       `json:"id"`
+	Name           string       `json:"name"`
+	Description    string       `json:"description,omitempty"`
+	Category       string       `json:"category,omitempty"` // java | web | docker | script
+	Tags           []string     `json:"tags,omitempty"`
+	DeployStrategy string       `json:"deployStrategy,omitempty"` // parallel | rolling | canary
+	WorkDir        string       `json:"workDir,omitempty"`        // 任务默认本地工作目录
+	ServerIDs      []string     `json:"serverIds"`
+	Steps          []StepConfig `json:"steps"`
 }
 
 // PresetStage 组合内的执行波次（波次间串行，波次内并行）
@@ -137,11 +159,12 @@ type PresetConfig struct {
 
 // EnvConfig 单个环境的完整配置（workspaces/<env>.json）
 type EnvConfig struct {
-	Version int            `json:"version"`
-	Meta    EnvMeta        `json:"meta"`
-	Servers []ServerConfig `json:"servers"`
-	Tasks   []TaskConfig   `json:"tasks"`
-	Presets []PresetConfig `json:"presets,omitempty"`
+	Version   int               `json:"version"`
+	Meta      EnvMeta           `json:"meta"`
+	Variables map[string]string `json:"variables,omitempty"`
+	Servers   []ServerConfig    `json:"servers"`
+	Tasks     []TaskConfig      `json:"tasks"`
+	Presets   []PresetConfig    `json:"presets,omitempty"`
 }
 
 // FindServer 按 ID 查找服务器
@@ -207,6 +230,17 @@ func isValidEnvLevel(level string) bool {
 	}
 }
 
+// NormalizeDeployStrategy 校验并规范化多机发布策略（空字符串表示遵循任务/默认并发）
+func NormalizeDeployStrategy(s string) (string, bool) {
+	norm := strings.ToLower(strings.TrimSpace(s))
+	switch norm {
+	case "", StrategyParallel, StrategyRolling, StrategyCanary:
+		return norm, true
+	default:
+		return norm, false
+	}
+}
+
 // DangerousRemotePaths 远端禁止执行递归清理或重命名备份的高危系统根路径
 var DangerousRemotePaths = map[string]bool{
 	"/": true, "/*": true, "/bin": true, "/boot": true,
@@ -257,6 +291,20 @@ func ValidateAndNormalize(cfg *EnvConfig) error {
 	}
 	if cfg.Presets == nil {
 		cfg.Presets = []PresetConfig{}
+	}
+	if len(cfg.Variables) > 0 {
+		cleanVars := make(map[string]string, len(cfg.Variables))
+		for k, v := range cfg.Variables {
+			tk := strings.TrimSpace(k)
+			if tk != "" {
+				cleanVars[tk] = v
+			}
+		}
+		if len(cleanVars) > 0 {
+			cfg.Variables = cleanVars
+		} else {
+			cfg.Variables = nil
+		}
 	}
 
 	if err := validateServers(cfg.Servers); err != nil {
@@ -311,6 +359,42 @@ func validateServers(servers []ServerConfig) error {
 		if sv.AuthType != "password" && sv.AuthType != "key" {
 			return fmt.Errorf("服务器 %q：不支持的认证方式 %q", sv.Name, sv.AuthType)
 		}
+		sv.JumpServerID = strings.TrimSpace(sv.JumpServerID)
+	}
+	jumpMap := make(map[string]string, len(servers))
+	nameMap := make(map[string]string, len(servers))
+	for _, sv := range servers {
+		jumpMap[sv.ID] = sv.JumpServerID
+		nameMap[sv.ID] = sv.Name
+	}
+	for _, sv := range servers {
+		if sv.JumpServerID == "" {
+			continue
+		}
+		if sv.JumpServerID == sv.ID {
+			return fmt.Errorf("服务器 %q：跳板机不能指向自身", sv.Name)
+		}
+		if _, ok := jumpMap[sv.JumpServerID]; !ok {
+			return fmt.Errorf("服务器 %q：跳板机 %q 不存在", sv.Name, sv.JumpServerID)
+		}
+		seen := map[string]bool{sv.ID: true}
+		cur := sv.JumpServerID
+		hops := 0
+		for cur != "" {
+			if seen[cur] {
+				return fmt.Errorf("服务器 %q：跳板机配置存在循环引用", sv.Name)
+			}
+			seen[cur] = true
+			hops++
+			if hops > 3 {
+				return fmt.Errorf("服务器 %q：跳板机链路不能超过 3 跳", sv.Name)
+			}
+			next, ok := jumpMap[cur]
+			if !ok && cur != "" {
+				return fmt.Errorf("服务器 %q：跳板机链路中的 %q 不存在", nameMap[sv.ID], cur)
+			}
+			cur = next
+		}
 	}
 	return nil
 }
@@ -333,6 +417,23 @@ func validateTasks(tasks []TaskConfig) error {
 			t.Name = fmt.Sprintf("任务-%d", i+1)
 		}
 		t.Category = normalizeCategory(t.Category)
+		normStrategy, ok := NormalizeDeployStrategy(t.DeployStrategy)
+		if !ok {
+			return fmt.Errorf("发布任务 %q：不支持的发布策略 %q", t.Name, t.DeployStrategy)
+		}
+		t.DeployStrategy = normStrategy
+		if len(t.Tags) > 0 {
+			seenTag := make(map[string]bool, len(t.Tags))
+			cleanTags := make([]string, 0, len(t.Tags))
+			for _, tag := range t.Tags {
+				tag = strings.TrimSpace(tag)
+				if tag != "" && !seenTag[tag] {
+					seenTag[tag] = true
+					cleanTags = append(cleanTags, tag)
+				}
+			}
+			t.Tags = cleanTags
+		}
 		if t.ServerIDs == nil {
 			t.ServerIDs = []string{}
 		}
@@ -371,6 +472,15 @@ func validateSteps(taskName string, steps []StepConfig) error {
 		case StepUpload:
 			if strings.TrimSpace(st.Name) == "" {
 				st.Name = "上传文件"
+			}
+			if st.BackupKeep < 0 {
+				st.BackupKeep = 0
+			}
+			st.TransferMode = strings.ToLower(strings.TrimSpace(st.TransferMode))
+			switch st.TransferMode {
+			case "", TransferSFTP, TransferArchive, TransferIncremental:
+			default:
+				return fmt.Errorf("任务 %q 步骤 %q：不支持的传输模式 %q", taskName, st.Name, st.TransferMode)
 			}
 			if (st.CleanRemote || st.BackupRemote) && strings.TrimSpace(st.RemotePath) != "" && IsDangerousRemotePath(st.RemotePath) {
 				return fmt.Errorf("任务 %q 步骤 %q：禁止对高危系统路径 %q 执行清理或重命名备份", taskName, st.Name, st.RemotePath)
@@ -459,10 +569,23 @@ func cloneEnvConfig(cfg *EnvConfig) *EnvConfig {
 		Tasks:   make([]TaskConfig, len(cfg.Tasks)),
 		Presets: make([]PresetConfig, len(cfg.Presets)),
 	}
+	if cfg.Variables != nil {
+		cp.Variables = make(map[string]string, len(cfg.Variables))
+		for k, v := range cfg.Variables {
+			cp.Variables[k] = v
+		}
+	}
 	copy(cp.Servers, cfg.Servers)
+	for i := range cp.Servers {
+		cp.Servers[i].JumpServer = nil
+	}
 	for i := range cfg.Tasks {
 		srcT := cfg.Tasks[i]
 		dstT := srcT
+		if srcT.Tags != nil {
+			dstT.Tags = make([]string, len(srcT.Tags))
+			copy(dstT.Tags, srcT.Tags)
+		}
 		if srcT.ServerIDs != nil {
 			dstT.ServerIDs = make([]string, len(srcT.ServerIDs))
 			copy(dstT.ServerIDs, srcT.ServerIDs)
@@ -504,7 +627,7 @@ func cloneEnvConfig(cfg *EnvConfig) *EnvConfig {
 	return cp
 }
 
-// ExpandEnvVariables 返回展开凭据中 ${ENV_VAR} 占位符后的深拷贝副本
+// ExpandEnvVariables 返回展开凭据中 ${ENV_VAR} 占位符并解析跳板机链后的深拷贝副本
 func ExpandEnvVariables(cfg *EnvConfig) *EnvConfig {
 	if cfg == nil {
 		return nil
@@ -516,7 +639,56 @@ func ExpandEnvVariables(cfg *EnvConfig) *EnvConfig {
 		sv.Passphrase = expandEnv(sv.Passphrase)
 		sv.PrivateKeyPath = expandEnv(sv.PrivateKeyPath)
 	}
+	ResolveJumpServers(cp)
 	return cp
+}
+
+// ResolveJumpServers 为环境配置中的所有服务器解析并填充运行时跳板机链（最多 3 跳防环）
+func ResolveJumpServers(cfg *EnvConfig) {
+	if cfg == nil || len(cfg.Servers) == 0 {
+		return
+	}
+	pool := make([]ServerConfig, len(cfg.Servers))
+	copy(pool, cfg.Servers)
+	for i := range pool {
+		pool[i].JumpServer = nil
+	}
+	for i := range cfg.Servers {
+		cfg.Servers[i] = ResolveServerJumpChain(cfg.Servers[i], pool)
+	}
+}
+
+// ResolveServerJumpChain 为目标服务器构建独立的跳板机链副本（最多 3 跳防环）
+func ResolveServerJumpChain(target ServerConfig, pool []ServerConfig) ServerConfig {
+	poolMap := make(map[string]ServerConfig, len(pool))
+	for _, s := range pool {
+		s.JumpServer = nil
+		poolMap[s.ID] = s
+	}
+	target.JumpServer = nil
+	visited := map[string]bool{}
+	if target.ID != "" {
+		visited[target.ID] = true
+	}
+
+	var build func(jumpID string, depth int) *ServerConfig
+	build = func(jumpID string, depth int) *ServerConfig {
+		jumpID = strings.TrimSpace(jumpID)
+		if jumpID == "" || depth > 3 || visited[jumpID] {
+			return nil
+		}
+		srv, ok := poolMap[jumpID]
+		if !ok {
+			return nil
+		}
+		visited[jumpID] = true
+		cp := srv
+		cp.JumpServer = build(cp.JumpServerID, depth+1)
+		return &cp
+	}
+
+	target.JumpServer = build(target.JumpServerID, 1)
+	return target
 }
 
 var envPlaceholderPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)

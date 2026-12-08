@@ -3,6 +3,7 @@ package deployer
 import (
 	"context"
 	"fmt"
+	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -21,22 +22,41 @@ const (
 
 // PlanTask 单个任务在本次运行中的执行计划
 type PlanTask struct {
-	Task          config.TaskConfig
-	Servers       []config.ServerConfig
-	SkipStepIDs   map[string]bool
-	SkipLocalOnce bool
+	Task            config.TaskConfig
+	Servers         []config.ServerConfig
+	SkipStepIDs     map[string]bool
+	SkipLocalOnce   bool
+	Strategy        string
+	RollbackBackups map[string][]BackupRecord // serverID -> 待恢复的备份记录列表
 }
 
 // RunPlan 完整多波次发布计划
 type RunPlan struct {
-	RunID        string
-	EnvID        string
-	EnvName      string
-	Stages       [][]PlanTask
-	MaxWorkers   int
-	MaxPerServer int
-	Overrides    map[string]TaskOverrideRecord
-	OnEvent      func(RunEvent)
+	RunID              string
+	EnvID              string
+	EnvName            string
+	EnvLevel           string
+	EnvVars            map[string]string
+	WorkspaceRoot      string
+	Note               string
+	Trigger            string
+	Strategy           string
+	RollbackOf         string
+	Stages             [][]PlanTask
+	MaxWorkers         int
+	MaxPerServer       int
+	Overrides          map[string]TaskOverrideRecord
+	OnEvent            func(RunEvent)
+	WaitCanaryContinue func(context.Context, CanaryWaitingPayload) error
+}
+
+type runExecContext struct {
+	envID         string
+	envName       string
+	envLevel      string
+	envVars       map[string]string
+	workspaceRoot string
+	runID         string
 }
 
 type nodePlan struct {
@@ -46,6 +66,7 @@ type nodePlan struct {
 	steps    []config.StepConfig
 	stageIdx int
 	isLocal  bool
+	strategy string
 }
 
 // NewRunID 生成带毫秒精度的唯一批次编号（避免 1 秒内连发或快速重试碰撞）
@@ -86,15 +107,36 @@ func ExecutePlan(ctx context.Context, plan *RunPlan) (*RunRecord, error) {
 
 	overridesCopy := cloneTaskOverrides(plan.Overrides)
 
+	trigger := strings.TrimSpace(plan.Trigger)
+	if trigger == "" {
+		trigger = "web"
+	}
+	strategy := strings.ToLower(strings.TrimSpace(plan.Strategy))
+	if strategy == "" {
+		strategy = config.StrategyParallel
+	}
+	execCtx := runExecContext{
+		envID:         plan.EnvID,
+		envName:       plan.EnvName,
+		envLevel:      plan.EnvLevel,
+		envVars:       plan.EnvVars,
+		workspaceRoot: plan.WorkspaceRoot,
+		runID:         runID,
+	}
+
 	startTime := time.Now()
 	rec := &RunRecord{
-		ID:        runID,
-		EnvID:     plan.EnvID,
-		EnvName:   plan.EnvName,
-		Status:    StatusRunning,
-		Start:     startTime,
-		Overrides: overridesCopy,
-		Nodes:     make([]NodeRecord, 0),
+		ID:         runID,
+		EnvID:      plan.EnvID,
+		EnvName:    plan.EnvName,
+		Status:     StatusRunning,
+		Note:       strings.TrimSpace(plan.Note),
+		Trigger:    trigger,
+		Strategy:   strategy,
+		RollbackOf: strings.TrimSpace(plan.RollbackOf),
+		Start:      startTime,
+		Overrides:  overridesCopy,
+		Nodes:      make([]NodeRecord, 0),
 	}
 
 	// 按阶段预先展开节点计划树，保证前端一进入监控页即可看到完整结构
@@ -108,7 +150,7 @@ func ExecutePlan(ctx context.Context, plan *RunPlan) (*RunRecord, error) {
 	for sIdx, stage := range plan.Stages {
 		stageNodePlans[sIdx] = make([][]nodePlan, len(stage))
 		for tIdx, pt := range stage {
-			nps := buildTaskNodePlans(sIdx, pt)
+			nps := buildTaskNodePlans(sIdx, pt, plan.Strategy)
 			for i := range nps {
 				if serverSems != nil && !nps[i].isLocal && nps[i].server.ID != "" {
 					if _, ok := serverSems[nps[i].server.ID]; !ok {
@@ -136,6 +178,7 @@ func ExecutePlan(ctx context.Context, plan *RunPlan) (*RunRecord, error) {
 	rec.TotalNodes = len(rec.Nodes)
 
 	var recMu sync.Mutex
+	canaryGate := make(chan struct{}, 1)
 	emit := func(typ string, payload any) {
 		if plan.OnEvent != nil {
 			plan.OnEvent(RunEvent{Type: typ, Payload: payload})
@@ -210,7 +253,7 @@ func ExecutePlan(ctx context.Context, plan *RunPlan) (*RunRecord, error) {
 					}
 					ok := func() bool {
 						defer func() { <-sem }()
-						return runSingleNode(ctx, *localPlan, updateNode, emit)
+						return runSingleNode(ctx, *localPlan, execCtx, updateNode, emit)
 					}()
 					if !ok {
 						stageFailed.Add(1)
@@ -221,42 +264,135 @@ func ExecutePlan(ctx context.Context, plan *RunPlan) (*RunRecord, error) {
 					}
 				}
 
-				// 2. 并发发布该任务绑定的各台服务器（先占单机并发信号量，再占全局 Worker Pool 信号量，防止阻塞单机占满全局池）
-				var srvWG sync.WaitGroup
-				for _, sp := range srvPlans {
-					if ctx.Err() != nil {
-						markNodeSkipped(sp.record.NodeKey, "发布已中止", updateNode, emit)
-						continue
+				if len(srvPlans) == 0 {
+					return
+				}
+
+				runOneServer := func(np nodePlan) bool {
+					var srvSem chan struct{}
+					if serverSems != nil && np.server.ID != "" {
+						srvSem = serverSems[np.server.ID]
 					}
-					srvWG.Add(1)
-					go func(np nodePlan) {
-						defer srvWG.Done()
-						var srvSem chan struct{}
-						if serverSems != nil && np.server.ID != "" {
-							srvSem = serverSems[np.server.ID]
-						}
-						if srvSem != nil {
-							select {
-							case srvSem <- struct{}{}:
-								defer func() { <-srvSem }()
-							case <-ctx.Done():
-								markNodeSkipped(np.record.NodeKey, "发布已中止", updateNode, emit)
-								return
-							}
-						}
+					if srvSem != nil {
 						select {
-						case sem <- struct{}{}:
-							defer func() { <-sem }()
+						case srvSem <- struct{}{}:
+							defer func() { <-srvSem }()
 						case <-ctx.Done():
 							markNodeSkipped(np.record.NodeKey, "发布已中止", updateNode, emit)
+							return false
+						}
+					}
+					select {
+					case sem <- struct{}{}:
+						defer func() { <-sem }()
+					case <-ctx.Done():
+						markNodeSkipped(np.record.NodeKey, "发布已中止", updateNode, emit)
+						return false
+					}
+					return runSingleNode(ctx, np, execCtx, updateNode, emit)
+				}
+
+				taskStrategy := srvPlans[0].strategy
+				switch taskStrategy {
+				case config.StrategyRolling:
+					for i, sp := range srvPlans {
+						if ctx.Err() != nil {
+							for j := i; j < len(srvPlans); j++ {
+								markNodeSkipped(srvPlans[j].record.NodeKey, "发布已中止", updateNode, emit)
+							}
 							return
 						}
-						if !runSingleNode(ctx, np, updateNode, emit) {
+						if !runOneServer(sp) {
 							stageFailed.Add(1)
+							for j := i + 1; j < len(srvPlans); j++ {
+								markNodeSkipped(srvPlans[j].record.NodeKey, "滚动发布前序节点失败，已熔断", updateNode, emit)
+							}
+							return
 						}
-					}(sp)
+					}
+
+				case config.StrategyCanary:
+					first := srvPlans[0]
+					if !runOneServer(first) {
+						stageFailed.Add(1)
+						for j := 1; j < len(srvPlans); j++ {
+							markNodeSkipped(srvPlans[j].record.NodeKey, "金丝雀首台节点失败，已熔断", updateNode, emit)
+						}
+						return
+					}
+					if len(srvPlans) > 1 && plan.WaitCanaryContinue != nil {
+						select {
+						case canaryGate <- struct{}{}:
+						case <-ctx.Done():
+							for j := 1; j < len(srvPlans); j++ {
+								markNodeSkipped(srvPlans[j].record.NodeKey, "发布已中止", updateNode, emit)
+							}
+							return
+						}
+						payload := CanaryWaitingPayload{
+							TaskID:         first.task.ID,
+							TaskName:       first.task.Name,
+							ServerName:     first.server.Name,
+							RemainingCount: len(srvPlans) - 1,
+							Message:        fmt.Sprintf("金丝雀节点 %s (%s) 已完成，等待确认后继续发布其余 %d 台服务器", first.task.Name, first.server.Name, len(srvPlans)-1),
+						}
+						recMu.Lock()
+						rec.CanaryPaused = true
+						rec.CanaryMessage = payload.Message
+						recMu.Unlock()
+						emit(EventCanaryWaiting, payload)
+						wErr := plan.WaitCanaryContinue(ctx, payload)
+						recMu.Lock()
+						rec.CanaryPaused = false
+						rec.CanaryMessage = ""
+						recMu.Unlock()
+						emit(EventCanaryResumed, payload)
+						<-canaryGate
+						if wErr != nil {
+							reason := "发布已中止"
+							if ctx.Err() == nil {
+								reason = wErr.Error()
+							}
+							for j := 1; j < len(srvPlans); j++ {
+								markNodeSkipped(srvPlans[j].record.NodeKey, reason, updateNode, emit)
+							}
+							return
+						}
+					}
+					var srvWG sync.WaitGroup
+					for _, sp := range srvPlans[1:] {
+						if ctx.Err() != nil {
+							markNodeSkipped(sp.record.NodeKey, "发布已中止", updateNode, emit)
+							continue
+						}
+						srvWG.Add(1)
+						go func(np nodePlan) {
+							defer srvWG.Done()
+							if !runOneServer(np) {
+								stageFailed.Add(1)
+							}
+						}(sp)
+					}
+					srvWG.Wait()
+
+				default:
+					// 2. 并发发布该任务绑定的各台服务器（先占单机并发信号量，再占全局 Worker Pool 信号量，防止阻塞单机占满全局池）
+					var srvWG sync.WaitGroup
+					for _, sp := range srvPlans {
+						if ctx.Err() != nil {
+							markNodeSkipped(sp.record.NodeKey, "发布已中止", updateNode, emit)
+							continue
+						}
+						srvWG.Add(1)
+						go func(np nodePlan) {
+							defer srvWG.Done()
+							if !runOneServer(np) {
+								stageFailed.Add(1)
+							}
+						}(sp)
+					}
+					srvWG.Wait()
 				}
-				srvWG.Wait()
 			}(nps)
 		}
 		wg.Wait()
@@ -300,9 +436,20 @@ func ExecutePlan(ctx context.Context, plan *RunPlan) (*RunRecord, error) {
 	return finalSnap, nil
 }
 
-func buildTaskNodePlans(stageIdx int, pt PlanTask) []nodePlan {
+func effectiveTaskStrategy(planStrategy, taskOverrideStrategy, taskConfigStrategy string) string {
+	for _, cand := range []string{taskOverrideStrategy, planStrategy, taskConfigStrategy} {
+		s := strings.ToLower(strings.TrimSpace(cand))
+		if s == config.StrategyParallel || s == config.StrategyRolling || s == config.StrategyCanary {
+			return s
+		}
+	}
+	return config.StrategyParallel
+}
+
+func buildTaskNodePlans(stageIdx int, pt PlanTask, planStrategy string) []nodePlan {
 	localSteps := make([]config.StepConfig, 0)
 	nodeSteps := make([]config.StepConfig, 0)
+	strategy := effectiveTaskStrategy(planStrategy, pt.Strategy, pt.Task.DeployStrategy)
 
 	for _, st := range pt.Task.Steps {
 		if !st.IsEnabled() || (pt.SkipStepIDs != nil && pt.SkipStepIDs[st.ID]) {
@@ -335,11 +482,30 @@ func buildTaskNodePlans(stageIdx int, pt PlanTask) []nodePlan {
 			steps:    localSteps,
 			stageIdx: stageIdx,
 			isLocal:  true,
+			strategy: strategy,
 		})
 	}
 
 	for _, srv := range pt.Servers {
-		if len(nodeSteps) == 0 && len(localSteps) > 0 {
+		srvSteps := nodeSteps
+		if len(pt.RollbackBackups) > 0 {
+			if bks := pt.RollbackBackups[srv.ID]; len(bks) > 0 {
+				rbSteps := make([]config.StepConfig, 0, len(bks)+len(nodeSteps))
+				for idx := len(bks) - 1; idx >= 0; idx-- {
+					bk := bks[idx]
+					rbSteps = append(rbSteps, config.StepConfig{
+						ID:                 fmt.Sprintf("rb-%d", len(bks)-idx),
+						Type:               config.StepRollbackRestore,
+						Name:               "恢复备份 " + path.Base(bk.TargetPath),
+						RemotePath:         bk.TargetPath,
+						RollbackBackupPath: bk.BackupPath,
+					})
+				}
+				rbSteps = append(rbSteps, nodeSteps...)
+				srvSteps = rbSteps
+			}
+		}
+		if len(srvSteps) == 0 && len(localSteps) > 0 {
 			// 任务只有 runOnce 本地步骤时，无需为服务器再造空节点
 			continue
 		}
@@ -354,12 +520,13 @@ func buildTaskNodePlans(stageIdx int, pt PlanTask) []nodePlan {
 				ServerHost: srv.Host,
 				StageIndex: stageIdx,
 				Status:     StatusPending,
-				Steps:      toStepRecords(nodeSteps),
+				Steps:      toStepRecords(srvSteps),
 			},
 			task:     pt.Task,
 			server:   srv,
-			steps:    nodeSteps,
+			steps:    srvSteps,
 			stageIdx: stageIdx,
+			strategy: strategy,
 		})
 	}
 	return out
@@ -395,7 +562,24 @@ func markNodeSkipped(nodeKey, reason string, updateNode func(string, func(*NodeR
 	})
 }
 
-func runSingleNode(ctx context.Context, np nodePlan, updateNode func(string, func(*NodeRecord)), emit func(string, any)) bool {
+// RenderStepWithVars 按运行上下文变量渲染单个步骤的命令、路径与探活地址（返回渲染后的副本）
+func RenderStepWithVars(st config.StepConfig, vars map[string]string, workspaceRoot, taskWorkDir string) config.StepConfig {
+	out := st
+	out.Command = config.RenderTemplate(st.Command, vars)
+	out.OnFailCommand = config.RenderTemplate(st.OnFailCommand, vars)
+	out.LocalPath = config.RenderTemplate(st.LocalPath, vars)
+	out.RemotePath = config.RenderTemplate(st.RemotePath, vars)
+	out.CheckURL = config.RenderTemplate(st.CheckURL, vars)
+	renderedStepDir := config.RenderTemplate(st.WorkDir, vars)
+	if st.Type == config.StepLocalCmd {
+		out.WorkDir = config.ResolveWorkDir(workspaceRoot, taskWorkDir, renderedStepDir)
+	} else {
+		out.WorkDir = renderedStepDir
+	}
+	return out
+}
+
+func runSingleNode(ctx context.Context, np nodePlan, execCtx runExecContext, updateNode func(string, func(*NodeRecord)), emit func(string, any)) bool {
 	nodeStart := time.Now()
 	nodeKey := np.record.NodeKey
 	label := np.task.Name
@@ -403,6 +587,14 @@ func runSingleNode(ctx context.Context, np nodePlan, updateNode func(string, fun
 		label = fmt.Sprintf("%s@%s", np.task.Name, np.server.Name)
 	}
 	log := logger.NewServiceLogger(label, np.stageIdx)
+
+	var srvRef *config.ServerConfig
+	if !np.isLocal && (np.server.ID != "" || np.server.Host != "") {
+		srvRef = &np.server
+	}
+	stepVars := config.BuildStepVars(execCtx.envID, execCtx.envName, execCtx.envLevel, execCtx.envVars, np.task, srvRef, execCtx.runID)
+	taskWorkDir := config.RenderTemplate(np.task.WorkDir, stepVars)
+	baseWorkDir := config.ResolveWorkDir(execCtx.workspaceRoot, taskWorkDir, "")
 
 	updateNode(nodeKey, func(n *NodeRecord) { n.Status = StatusRunning })
 	emit(EventNodeStarted, NodeStartedPayload{NodeKey: nodeKey})
@@ -449,7 +641,7 @@ func runSingleNode(ctx context.Context, np nodePlan, updateNode func(string, fun
 	var failedStepID string
 	var nodeErr error
 
-	for idx, step := range np.steps {
+	for idx, rawStep := range np.steps {
 		if err := ctx.Err(); err != nil {
 			updateNode(nodeKey, func(n *NodeRecord) {
 				for k := idx; k < len(n.Steps); k++ {
@@ -459,7 +651,7 @@ func runSingleNode(ctx context.Context, np nodePlan, updateNode func(string, fun
 				}
 			})
 			nodeErr = err
-			failedStepID = step.ID
+			failedStepID = rawStep.ID
 			break
 		}
 
@@ -471,15 +663,15 @@ func runSingleNode(ctx context.Context, np nodePlan, updateNode func(string, fun
 		})
 		emit(EventStepStarted, StepStartedPayload{
 			NodeKey: nodeKey,
-			StepID:  step.ID,
-			Type:    step.Type,
-			Name:    step.Name,
+			StepID:  rawStep.ID,
+			Type:    rawStep.Type,
+			Name:    rawStep.Name,
 		})
 
 		stepLog := func(level, text string) {
 			emit(EventStepLog, StepLogPayload{
 				NodeKey: nodeKey,
-				StepID:  step.ID,
+				StepID:  rawStep.ID,
 				Time:    time.Now().Format("15:04:05"),
 				Level:   level,
 				Text:    text,
@@ -487,18 +679,17 @@ func runSingleNode(ctx context.Context, np nodePlan, updateNode func(string, fun
 		}
 
 		var err error
+		var stepBackups []BackupRecord
+		step := RenderStepWithVars(rawStep, stepVars, execCtx.workspaceRoot, taskWorkDir)
+
 		switch step.Type {
 		case config.StepLocalCmd:
-			workDir := strings.TrimSpace(step.WorkDir)
-			if workDir == "" {
-				workDir = strings.TrimSpace(np.task.WorkDir)
-			}
 			timeoutSec := step.TimeoutSec
 			if timeoutSec <= 0 {
 				timeoutSec = DefaultLocalCmdTimeoutSec
 			}
 			stepCtx, stepCancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
-			err = ExecuteLocalCommandDirContext(stepCtx, step.Command, workDir, nil, log, func(line string) {
+			err = ExecuteLocalCommandDirContext(stepCtx, step.Command, step.WorkDir, nil, log, func(line string) {
 				stepLog("info", line)
 			})
 			stepCancel()
@@ -507,13 +698,16 @@ func runSingleNode(ctx context.Context, np nodePlan, updateNode func(string, fun
 			var up *SFTPUploader
 			up, err = ensureSFTP()
 			if err == nil {
-				_, err = up.UploadStepContext(ctx, UploadStepOptions{
+				var upStats *UploadStats
+				upStats, err = up.UploadStepContext(ctx, UploadStepOptions{
 					LocalPath:    step.LocalPath,
-					BaseWorkDir:  np.task.WorkDir,
+					BaseWorkDir:  baseWorkDir,
 					RemotePath:   step.RemotePath,
 					Exclude:      step.Exclude,
 					CleanRemote:  step.CleanRemote,
 					BackupRemote: step.BackupRemote,
+					BackupKeep:   step.BackupKeep,
+					TransferMode: step.TransferMode,
 					OnProgress: func(p UploadProgress) {
 						emit(EventStepProgress, StepProgressPayload{
 							NodeKey:     nodeKey,
@@ -526,6 +720,18 @@ func runSingleNode(ctx context.Context, np nodePlan, updateNode func(string, fun
 						})
 					},
 					OnLog: func(line string) { stepLog("info", line) },
+				})
+				if upStats != nil && len(upStats.Backups) > 0 {
+					stepBackups = upStats.Backups
+				}
+			}
+
+		case config.StepRollbackRestore:
+			var up *SFTPUploader
+			up, err = ensureSFTP()
+			if err == nil {
+				err = up.RestoreBackupContext(ctx, step.RemotePath, step.RollbackBackupPath, func(line string) {
+					stepLog("info", line)
 				})
 			}
 
@@ -598,6 +804,7 @@ func runSingleNode(ctx context.Context, np nodePlan, updateNode func(string, fun
 					n.Steps[idx].Status = StatusFailed
 					n.Steps[idx].DurationMs = stepDur
 					n.Steps[idx].Error = err.Error()
+					n.Steps[idx].Backups = stepBackups
 				}
 				for k := idx + 1; k < len(n.Steps); k++ {
 					n.Steps[k].Status = StatusSkipped
@@ -609,6 +816,7 @@ func runSingleNode(ctx context.Context, np nodePlan, updateNode func(string, fun
 				Status:     StatusFailed,
 				DurationMs: stepDur,
 				Error:      err.Error(),
+				Backups:    stepBackups,
 			})
 			failedStepID = step.ID
 			nodeErr = err
@@ -620,6 +828,7 @@ func runSingleNode(ctx context.Context, np nodePlan, updateNode func(string, fun
 			if idx < len(n.Steps) {
 				n.Steps[idx].Status = StatusOK
 				n.Steps[idx].DurationMs = stepDur
+				n.Steps[idx].Backups = stepBackups
 			}
 		})
 		emit(EventStepFinished, StepFinishedPayload{
@@ -627,6 +836,7 @@ func runSingleNode(ctx context.Context, np nodePlan, updateNode func(string, fun
 			StepID:     step.ID,
 			Status:     StatusOK,
 			DurationMs: stepDur,
+			Backups:    stepBackups,
 		})
 	}
 
@@ -665,8 +875,19 @@ func runSingleNode(ctx context.Context, np nodePlan, updateNode func(string, fun
 	return true
 }
 
+// RetryOptions 控制失败重试计划的生成范围
+type RetryOptions struct {
+	MaxWorkers           int
+	IncludeSkippedStages bool
+}
+
 // BuildRetryPlan 根据前一次运行记录构造仅重试失败/中止节点的发布计划（保留原波次顺序与覆盖服务器）
 func BuildRetryPlan(cfg *config.EnvConfig, prev *RunRecord, maxWorkers int) (*RunPlan, error) {
+	return BuildRetryPlanWithOptions(cfg, prev, RetryOptions{MaxWorkers: maxWorkers})
+}
+
+// BuildRetryPlanWithOptions 支持选择是否接续因前置失败而被熔断跳过的后续波次或滚动/金丝雀节点
+func BuildRetryPlanWithOptions(cfg *config.EnvConfig, prev *RunRecord, opts RetryOptions) (*RunPlan, error) {
 	if cfg == nil || prev == nil {
 		return nil, fmt.Errorf("缺少环境配置或历史记录，无法生成重试计划")
 	}
@@ -709,7 +930,8 @@ func BuildRetryPlan(cfg *config.EnvConfig, prev *RunRecord, maxWorkers int) (*Ru
 			tb.allSeen[n.ServerID] = true
 			tb.allSrvs = append(tb.allSrvs, n.ServerID)
 		}
-		if n.Status != StatusFailed && n.Status != StatusCanceled {
+		retryThis := n.Status == StatusFailed || n.Status == StatusCanceled || (opts.IncludeSkippedStages && n.Status == StatusSkipped)
+		if !retryThis {
 			continue
 		}
 		hasRetryable = true
@@ -722,7 +944,7 @@ func BuildRetryPlan(cfg *config.EnvConfig, prev *RunRecord, maxWorkers int) (*Ru
 	}
 
 	if !hasRetryable {
-		return nil, fmt.Errorf("上次批次没有失败或中止的节点，无需重试")
+		return nil, fmt.Errorf("上次批次没有可重试的节点")
 	}
 
 	sort.Ints(stageIndices)
@@ -774,16 +996,155 @@ func BuildRetryPlan(cfg *config.EnvConfig, prev *RunRecord, maxWorkers int) (*Ru
 	}
 
 	if len(stages) == 0 {
-		return nil, fmt.Errorf("失败节点对应的任务或服务器已在当前配置中移除")
+		return nil, fmt.Errorf("失败或待续跑节点对应的任务或服务器已在当前配置中移除")
 	}
 
 	return &RunPlan{
 		RunID:        NewRunID(),
 		EnvID:        prev.EnvID,
 		EnvName:      cfg.Meta.Name,
+		EnvLevel:     cfg.Meta.Level,
+		EnvVars:      cfg.Variables,
+		Trigger:      "retry",
+		Strategy:     prev.Strategy,
+		Note:         prev.Note,
+		Stages:       stages,
+		MaxWorkers:   opts.MaxWorkers,
+		MaxPerServer: config.DefaultMaxPerServer,
+		Overrides:    cloneTaskOverrides(prev.Overrides),
+	}, nil
+}
+
+// BuildRollbackPlan 根据前一次运行记录中的远端备份生成一键回滚计划（恢复备份 + 重跑上传后的重启/探活步骤）
+func BuildRollbackPlan(cfg *config.EnvConfig, prev *RunRecord, maxWorkers int) (*RunPlan, error) {
+	if cfg == nil || prev == nil {
+		return nil, fmt.Errorf("缺少环境配置或历史记录，无法生成回滚计划")
+	}
+
+	type rbTaskBucket struct {
+		taskID  string
+		srvs    []string
+		srvSeen map[string]bool
+		backups map[string][]BackupRecord
+	}
+	type rbStageBucket struct {
+		taskOrder []string
+		tasks     map[string]*rbTaskBucket
+	}
+
+	stageMap := make(map[int]*rbStageBucket)
+	var stageIndices []int
+	totalBackups := 0
+
+	for _, n := range prev.Nodes {
+		if n.IsLocalOnce || n.ServerID == "" {
+			continue
+		}
+		var nodeBackups []BackupRecord
+		for _, st := range n.Steps {
+			if len(st.Backups) > 0 {
+				nodeBackups = append(nodeBackups, st.Backups...)
+			}
+		}
+		if len(nodeBackups) == 0 {
+			continue
+		}
+		totalBackups += len(nodeBackups)
+
+		sb, ok := stageMap[n.StageIndex]
+		if !ok {
+			sb = &rbStageBucket{tasks: make(map[string]*rbTaskBucket)}
+			stageMap[n.StageIndex] = sb
+			stageIndices = append(stageIndices, n.StageIndex)
+		}
+		tb, ok := sb.tasks[n.TaskID]
+		if !ok {
+			tb = &rbTaskBucket{
+				taskID:  n.TaskID,
+				srvSeen: make(map[string]bool),
+				backups: make(map[string][]BackupRecord),
+			}
+			sb.tasks[n.TaskID] = tb
+			sb.taskOrder = append(sb.taskOrder, n.TaskID)
+		}
+		if !tb.srvSeen[n.ServerID] {
+			tb.srvSeen[n.ServerID] = true
+			tb.srvs = append(tb.srvs, n.ServerID)
+		}
+		tb.backups[n.ServerID] = append(tb.backups[n.ServerID], nodeBackups...)
+	}
+
+	if totalBackups == 0 {
+		return nil, fmt.Errorf("批次 #%s 未产生远端备份记录，无法自动回滚", prev.ID)
+	}
+
+	sort.Ints(stageIndices)
+	stages := make([][]PlanTask, 0, len(stageIndices))
+	for _, sIdx := range stageIndices {
+		sb := stageMap[sIdx]
+		pts := make([]PlanTask, 0, len(sb.taskOrder))
+		for _, tid := range sb.taskOrder {
+			tb := sb.tasks[tid]
+			t := cfg.FindTask(tid)
+			if t == nil {
+				continue
+			}
+			srvs := make([]config.ServerConfig, 0, len(tb.srvs))
+			for _, sid := range tb.srvs {
+				if s := cfg.FindServer(sid); s != nil {
+					srvs = append(srvs, *s)
+				}
+			}
+			if len(srvs) == 0 {
+				continue
+			}
+
+			// 提取最后一个 upload 步骤之后的启用 remote_cmd / health_check 步骤用于重启与验证
+			lastUploadIdx := -1
+			for i, st := range t.Steps {
+				if st.IsEnabled() && st.Type == config.StepUpload {
+					lastUploadIdx = i
+				}
+			}
+			var postSteps []config.StepConfig
+			if lastUploadIdx >= 0 && lastUploadIdx+1 < len(t.Steps) {
+				for _, st := range t.Steps[lastUploadIdx+1:] {
+					if st.IsEnabled() && (st.Type == config.StepRemoteCmd || st.Type == config.StepHealthCheck) {
+						postSteps = append(postSteps, st)
+					}
+				}
+			}
+			rbTask := *t
+			rbTask.Steps = postSteps
+
+			pts = append(pts, PlanTask{
+				Task:            rbTask,
+				Servers:         srvs,
+				SkipLocalOnce:   true,
+				RollbackBackups: tb.backups,
+			})
+		}
+		if len(pts) > 0 {
+			stages = append(stages, pts)
+		}
+	}
+
+	if len(stages) == 0 {
+		return nil, fmt.Errorf("可回滚节点对应的任务或服务器已在当前配置中移除")
+	}
+
+	return &RunPlan{
+		RunID:        NewRunID(),
+		EnvID:        prev.EnvID,
+		EnvName:      cfg.Meta.Name,
+		EnvLevel:     cfg.Meta.Level,
+		EnvVars:      cfg.Variables,
+		Trigger:      "rollback",
+		Strategy:     prev.Strategy,
+		RollbackOf:   prev.ID,
+		Note:         "回滚批次 #" + prev.ID,
 		Stages:       stages,
 		MaxWorkers:   maxWorkers,
 		MaxPerServer: config.DefaultMaxPerServer,
-		Overrides:    cloneTaskOverrides(prev.Overrides),
 	}, nil
 }

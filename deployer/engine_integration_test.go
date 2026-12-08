@@ -1,6 +1,9 @@
 package deployer
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -20,6 +23,7 @@ import (
 	"time"
 
 	"multi-service-deploy/config"
+	"multi-service-deploy/logger"
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
@@ -731,5 +735,366 @@ func TestHealthCheckFallbacksWhenTunnelProhibited(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(remoteLogs, "\n"), "远端命令兜底") {
 		t.Fatalf("expected logs to record remote probe fallback, got %v", remoteLogs)
+	}
+}
+
+func TestJumpServerSSHAndCommandExecution(t *testing.T) {
+	bastion := startMockSSHServer(t)
+	target := startMockSSHServer(t)
+
+	jumpCfg := config.ServerConfig{
+		ID:       "bastion",
+		Name:     "跳板机",
+		Host:     bastion.host,
+		Port:     bastion.port,
+		Username: "tester",
+		Password: "secret",
+	}
+	targetCfg := config.ServerConfig{
+		ID:           "target",
+		Name:         "目标机",
+		Host:         target.host,
+		Port:         target.port,
+		Username:     "tester",
+		Password:     "secret",
+		JumpServerID: "bastion",
+		JumpServer:   &jumpCfg,
+	}
+
+	client, err := NewSSHClientContext(context.Background(), targetCfg, logger.NewServiceLogger("jump-test", 0))
+	if err != nil {
+		t.Fatalf("expected jump SSH connection to succeed, got: %v", err)
+	}
+	defer client.Close()
+
+	out, err := client.ExecuteRemoteCapture(context.Background(), "echo via-jump")
+	if err != nil {
+		t.Fatalf("ExecuteRemoteCapture via jump failed: %v", err)
+	}
+	if !strings.Contains(out, "echo via-jump") {
+		t.Fatalf("unexpected remote capture output: %q", out)
+	}
+	target.mu.Lock()
+	targetCmds := len(target.cmds)
+	target.mu.Unlock()
+	if targetCmds == 0 {
+		t.Fatal("expected target SSH server to receive command through bastion")
+	}
+}
+
+func TestBackupRotationAndRollbackPlanExecution(t *testing.T) {
+	mock := startMockSSHServer(t)
+	srvCfg := config.ServerConfig{
+		ID:       "srv-1",
+		Name:     "Mock1",
+		Host:     mock.host,
+		Port:     mock.port,
+		Username: "tester",
+		Password: "secret",
+	}
+
+	localFile := filepath.Join(t.TempDir(), "app.jar")
+	if err := os.WriteFile(localFile, []byte("v1"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 预先在 mock 远端目录放置 v0 及 3 份旧备份，验证 BackupKeep=2 会清理最早的备份
+	if err := os.WriteFile(filepath.Join(mock.rootDir, "app.jar"), []byte("v0-current"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, oldName := range []string{
+		"app.jar.bak.20260101-000001-000",
+		"app.jar.bak.20260101-000002-000",
+		"app.jar.bak.20260101-000003-000",
+	} {
+		if err := os.WriteFile(filepath.Join(mock.rootDir, oldName), []byte("old"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	task := config.TaskConfig{
+		ID:        "t1",
+		Name:      "svc",
+		ServerIDs: []string{"srv-1"},
+		Steps: []config.StepConfig{
+			{ID: "st-up", Type: config.StepUpload, Name: "上传", LocalPath: localFile, RemotePath: "app.jar", BackupRemote: true, BackupKeep: 2},
+			{ID: "st-cmd", Type: config.StepRemoteCmd, Name: "重启", Command: "echo restart-${SERVER_NAME}"},
+		},
+	}
+	cfg := &config.EnvConfig{
+		Version: config.CurrentConfigVersion,
+		Meta:    config.EnvMeta{Name: "测试", Level: config.EnvLevelTest},
+		Servers: []config.ServerConfig{srvCfg},
+		Tasks:   []config.TaskConfig{task},
+	}
+
+	rec, err := ExecutePlan(context.Background(), &RunPlan{
+		EnvID:   "test",
+		EnvName: "测试",
+		Stages:  [][]PlanTask{{PlanTask{Task: task, Servers: []config.ServerConfig{srvCfg}}}},
+	})
+	if err != nil || rec.Status != StatusSuccess {
+		t.Fatalf("deploy failed: err=%v rec=%+v", err, rec)
+	}
+
+	// 确认远端是 v1，且只保留最近 2 份 .bak
+	gotBytes, err := os.ReadFile(filepath.Join(mock.rootDir, "app.jar"))
+	if err != nil || string(gotBytes) != "v1" {
+		t.Fatalf("expected app.jar=v1, got %q (err=%v)", string(gotBytes), err)
+	}
+	entries, _ := os.ReadDir(mock.rootDir)
+	bakCount := 0
+	for _, ent := range entries {
+		if strings.HasPrefix(ent.Name(), "app.jar.bak.") {
+			bakCount++
+		}
+	}
+	if bakCount != 2 {
+		t.Fatalf("expected 2 backups kept after rotation, got %d", bakCount)
+	}
+	if len(rec.Nodes[0].Steps[0].Backups) != 1 {
+		t.Fatalf("expected StepRecord.Backups recorded, got %+v", rec.Nodes[0].Steps[0].Backups)
+	}
+
+	// 构造并执行回滚计划，应恢复回 v0-current 并重跑重启命令
+	rbPlan, err := BuildRollbackPlan(cfg, rec, 2)
+	if err != nil {
+		t.Fatalf("BuildRollbackPlan failed: %v", err)
+	}
+	rbRec, err := ExecutePlan(context.Background(), rbPlan)
+	if err != nil || rbRec.Status != StatusSuccess {
+		t.Fatalf("rollback execution failed: err=%v rec=%+v", err, rbRec)
+	}
+	restoredBytes, err := os.ReadFile(filepath.Join(mock.rootDir, "app.jar"))
+	if err != nil || string(restoredBytes) != "v0-current" {
+		t.Fatalf("expected rolled back app.jar=v0-current, got %q (err=%v)", string(restoredBytes), err)
+	}
+}
+
+func TestRetryWithSkippedStagesAndRollingAndCanary(t *testing.T) {
+	mock1 := startMockSSHServer(t)
+	mock2 := startMockSSHServer(t)
+	mock1.failCmd = "fail-stage1"
+
+	s1 := config.ServerConfig{ID: "s1", Name: "M1", Host: mock1.host, Port: mock1.port, Username: "tester", Password: "secret"}
+	s2 := config.ServerConfig{ID: "s2", Name: "M2", Host: mock2.host, Port: mock2.port, Username: "tester", Password: "secret"}
+
+	t1 := config.TaskConfig{
+		ID: "t1", Name: "wave1", ServerIDs: []string{"s1"},
+		Steps: []config.StepConfig{{ID: "st1", Type: config.StepRemoteCmd, Name: "cmd1", Command: "fail-stage1"}},
+	}
+	t2 := config.TaskConfig{
+		ID: "t2", Name: "wave2", ServerIDs: []string{"s2"},
+		Steps: []config.StepConfig{{ID: "st2", Type: config.StepRemoteCmd, Name: "cmd2", Command: "ok-stage2"}},
+	}
+	cfg := &config.EnvConfig{
+		Version: config.CurrentConfigVersion,
+		Meta:    config.EnvMeta{Name: "测试", Level: config.EnvLevelTest},
+		Servers: []config.ServerConfig{s1, s2},
+		Tasks:   []config.TaskConfig{t1, t2},
+	}
+
+	firstRec, _ := ExecutePlan(context.Background(), &RunPlan{
+		EnvID: "test", EnvName: "测试",
+		Stages: [][]PlanTask{
+			{{Task: t1, Servers: []config.ServerConfig{s1}}},
+			{{Task: t2, Servers: []config.ServerConfig{s2}}},
+		},
+	})
+	if firstRec.Nodes[0].Status != StatusFailed || firstRec.Nodes[1].Status != StatusSkipped {
+		t.Fatalf("expected wave1 failed & wave2 skipped, got %+v", firstRec.Nodes)
+	}
+
+	// 修复 wave1 后按断点续跑应同时执行 wave1 与 skipped 的 wave2
+	mock1.mu.Lock()
+	mock1.failCmd = ""
+	mock1.mu.Unlock()
+	resumePlan, err := BuildRetryPlanWithOptions(cfg, firstRec, RetryOptions{MaxWorkers: 2, IncludeSkippedStages: true})
+	if err != nil {
+		t.Fatalf("BuildRetryPlanWithOptions failed: %v", err)
+	}
+	if len(resumePlan.Stages) != 2 {
+		t.Fatalf("expected 2 stages in resume plan, got %d", len(resumePlan.Stages))
+	}
+	resumeRec, _ := ExecutePlan(context.Background(), resumePlan)
+	if resumeRec.Status != StatusSuccess || resumeRec.SuccessNodes != 2 {
+		t.Fatalf("expected resumed run to succeed 2 nodes, got %+v", resumeRec)
+	}
+
+	// 验证滚动策略：首台失败则第 2 台直接 skipped
+	mock1.mu.Lock()
+	mock1.failCmd = "boom"
+	mock1.mu.Unlock()
+	rollTask := config.TaskConfig{
+		ID: "tr", Name: "rolling", ServerIDs: []string{"s1", "s2"}, DeployStrategy: config.StrategyRolling,
+		Steps: []config.StepConfig{{ID: "sr1", Type: config.StepRemoteCmd, Name: "run", Command: "boom"}},
+	}
+	rollRec, _ := ExecutePlan(context.Background(), &RunPlan{
+		EnvID: "test", EnvName: "测试",
+		Stages: [][]PlanTask{{{Task: rollTask, Servers: []config.ServerConfig{s1, s2}}}},
+	})
+	if rollRec.Nodes[0].Status != StatusFailed || rollRec.Nodes[1].Status != StatusSkipped {
+		t.Fatalf("expected rolling failure to skip second server, got %+v", rollRec.Nodes)
+	}
+
+	// 验证金丝雀策略：首台成功后触发 WaitCanaryContinue 放行再跑第 2 台
+	mock1.mu.Lock()
+	mock1.failCmd = ""
+	mock1.mu.Unlock()
+	canaryCalled := atomic.Bool{}
+	canaryTask := config.TaskConfig{
+		ID: "tc", Name: "canary", ServerIDs: []string{"s1", "s2"}, DeployStrategy: config.StrategyCanary,
+		Steps: []config.StepConfig{{ID: "sc1", Type: config.StepRemoteCmd, Name: "run", Command: "echo ok"}},
+	}
+	canaryRec, _ := ExecutePlan(context.Background(), &RunPlan{
+		EnvID: "test", EnvName: "测试",
+		Stages: [][]PlanTask{{{Task: canaryTask, Servers: []config.ServerConfig{s1, s2}}}},
+		WaitCanaryContinue: func(ctx context.Context, p CanaryWaitingPayload) error {
+			canaryCalled.Store(true)
+			if p.RemainingCount != 1 {
+				t.Errorf("expected remainingCount=1, got %d", p.RemainingCount)
+			}
+			return nil
+		},
+	})
+	if !canaryCalled.Load() || canaryRec.Status != StatusSuccess || canaryRec.SuccessNodes != 2 {
+		t.Fatalf("expected canary wait & resume to succeed, called=%v rec=%+v", canaryCalled.Load(), canaryRec)
+	}
+}
+
+func TestArchiveAndIncrementalUploadAndPreflight(t *testing.T) {
+	mock := startMockSSHServer(t)
+	srvCfg := config.ServerConfig{ID: "s1", Name: "M1", Host: mock.host, Port: mock.port, Username: "tester", Password: "secret"}
+
+	srcDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(srcDir, "sub"), 0755)
+	_ = os.WriteFile(filepath.Join(srcDir, "index.html"), []byte("<h1>hi</h1>"), 0644)
+	_ = os.WriteFile(filepath.Join(srcDir, "sub", "app.js"), []byte("console.log(1)"), 0644)
+	_ = os.WriteFile(filepath.Join(srcDir, "ignore.map"), []byte("map"), 0644)
+
+	// 1. 验证 tar.gz 打包过滤与内容完整性
+	var buf bytes.Buffer
+	cnt, _, err := packDirectoryTarGz(context.Background(), srcDir, []string{"*.map"}, &buf)
+	if err != nil || cnt != 2 {
+		t.Fatalf("packDirectoryTarGz failed: cnt=%d err=%v", cnt, err)
+	}
+	gr, err := gzip.NewReader(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(gr)
+	var archivedNames []string
+	for {
+		hdr, rErr := tr.Next()
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		if !hdr.FileInfo().IsDir() {
+			archivedNames = append(archivedNames, hdr.Name)
+		}
+	}
+	if len(archivedNames) != 2 {
+		t.Fatalf("expected 2 non-excluded files in tar.gz, got %v", archivedNames)
+	}
+
+	// 2. 验证增量上传：首次上传 2 个文件，第二次未改动全部跳过
+	client, err := NewSSHClientContext(context.Background(), srvCfg, logger.NewServiceLogger("inc", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	up, err := NewSFTPUploader(client, logger.NewServiceLogger("inc-sftp", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer up.Close()
+
+	st1, err := up.UploadStepContext(context.Background(), UploadStepOptions{
+		LocalPath:    srcDir,
+		RemotePath:   "dist",
+		Exclude:      []string{"*.map"},
+		TransferMode: config.TransferIncremental,
+	})
+	if err != nil || st1.TotalFiles != 2 {
+		t.Fatalf("first incremental upload unexpected: st=%+v err=%v", st1, err)
+	}
+	st2, err := up.UploadStepContext(context.Background(), UploadStepOptions{
+		LocalPath:    srcDir,
+		RemotePath:   "dist",
+		Exclude:      []string{"*.map"},
+		TransferMode: config.TransferIncremental,
+	})
+	if err != nil || st2.TotalFiles != 0 || st2.SkippedFiles != 2 {
+		t.Fatalf("second incremental upload should skip 2 files: st=%+v err=%v", st2, err)
+	}
+
+	// 3. 验证 PreflightCheck 预览与本地缺失检测
+	badTask := config.TaskConfig{
+		ID: "tb", Name: "missing-artifact", WorkDir: srcDir, ServerIDs: []string{"s1"},
+		Steps: []config.StepConfig{
+			{ID: "u1", Type: config.StepUpload, Name: "上传", LocalPath: "not-exist-*.jar", RemotePath: "apps/${SERVER_NAME}/"},
+		},
+	}
+	report := PreflightCheck(context.Background(), nil, &RunPlan{
+		EnvID: "prod", EnvName: "生产", EnvLevel: config.EnvLevelProd,
+		Stages: [][]PlanTask{{{Task: badTask, Servers: []config.ServerConfig{srvCfg}}}},
+	})
+	if report.OK || report.ErrorCount == 0 {
+		t.Fatalf("expected preflight to report error for missing artifact without build step: %+v", report)
+	}
+	if len(report.Previews) == 0 || !strings.Contains(report.Previews[0].Summary, "apps/M1/") {
+		t.Fatalf("expected rendered preview summary to contain server name, got %+v", report.Previews)
+	}
+}
+
+func TestDualCanaryTasksSerializedWaitGate(t *testing.T) {
+	mock1 := startMockSSHServer(t)
+	mock2 := startMockSSHServer(t)
+	s1 := config.ServerConfig{ID: "s1", Name: "M1", Host: mock1.host, Port: mock1.port, Username: "tester", Password: "secret"}
+	s2 := config.ServerConfig{ID: "s2", Name: "M2", Host: mock2.host, Port: mock2.port, Username: "tester", Password: "secret"}
+
+	t1 := config.TaskConfig{
+		ID: "c1", Name: "canary-a", ServerIDs: []string{"s1", "s2"}, DeployStrategy: config.StrategyCanary,
+		Steps: []config.StepConfig{{ID: "st1", Type: config.StepRemoteCmd, Name: "cmd", Command: "echo a"}},
+	}
+	t2 := config.TaskConfig{
+		ID: "c2", Name: "canary-b", ServerIDs: []string{"s1", "s2"}, DeployStrategy: config.StrategyCanary,
+		Steps: []config.StepConfig{{ID: "st2", Type: config.StepRemoteCmd, Name: "cmd", Command: "echo b"}},
+	}
+
+	var activeWaits atomic.Int32
+	var totalWaits atomic.Int32
+	var maxConcurrentWaits atomic.Int32
+
+	rec, err := ExecutePlan(context.Background(), &RunPlan{
+		EnvID:      "test",
+		EnvName:    "测试",
+		MaxWorkers: 4,
+		Stages: [][]PlanTask{{
+			{Task: t1, Servers: []config.ServerConfig{s1, s2}},
+			{Task: t2, Servers: []config.ServerConfig{s1, s2}},
+		}},
+		WaitCanaryContinue: func(ctx context.Context, p CanaryWaitingPayload) error {
+			cur := activeWaits.Add(1)
+			for {
+				prev := maxConcurrentWaits.Load()
+				if cur <= prev || maxConcurrentWaits.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(30 * time.Millisecond)
+			activeWaits.Add(-1)
+			totalWaits.Add(1)
+			return nil
+		},
+	})
+	if err != nil || rec.Status != StatusSuccess || rec.SuccessNodes != 4 {
+		t.Fatalf("expected dual canary tasks to succeed all 4 nodes, err=%v rec=%+v", err, rec)
+	}
+	if maxConcurrentWaits.Load() != 1 || totalWaits.Load() != 2 {
+		t.Fatalf("expected serialized canary waits (max=1, total=2), got max=%d total=%d", maxConcurrentWaits.Load(), totalWaits.Load())
 	}
 }

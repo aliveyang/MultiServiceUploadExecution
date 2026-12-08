@@ -30,6 +30,13 @@ type Settings struct {
 	AutoOpenBrowser *bool  `json:"autoOpen,omitempty"`
 	ActiveEnv       string `json:"activeEnv,omitempty"`
 	Theme           string `json:"theme,omitempty"` // light | dark
+	WorkspaceRoot   string `json:"workspaceRoot,omitempty"`
+	DesktopNotify   *bool  `json:"desktopNotify,omitempty"`
+}
+
+// EffectiveDesktopNotify 返回是否启用发布完成桌面通知（默认 true）
+func (st *Settings) EffectiveDesktopNotify() bool {
+	return st == nil || st.DesktopNotify == nil || *st.DesktopNotify
 }
 
 func intPtr(v int) *int {
@@ -93,6 +100,11 @@ func LoadSettings(wsDir string) (*Settings, error) {
 	}
 	if t := strings.ToLower(strings.TrimSpace(loaded.Theme)); t == "light" || t == "dark" {
 		st.Theme = t
+	}
+	st.WorkspaceRoot = strings.TrimSpace(loaded.WorkspaceRoot)
+	if loaded.DesktopNotify != nil {
+		v := *loaded.DesktopNotify
+		st.DesktopNotify = &v
 	}
 	return st, nil
 }
