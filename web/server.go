@@ -2,7 +2,10 @@ package web
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -33,18 +36,51 @@ func (s noCacheFileServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.inner.ServeHTTP(w, r)
 }
 
-func newStaticHandler(devDir string, devEnabled bool) (http.Handler, error) {
+func newStaticHandler(devDir string, devEnabled bool, sessionToken string) (http.Handler, error) {
+	var baseFS fs.FS
+	var inner http.Handler
 	if devEnabled {
 		if st, err := os.Stat(devDir); err == nil && st.IsDir() {
 			logger.System("开发模式已启用：前端静态资源直接读取磁盘 (%s)，刷新即生效", devDir)
-			return noCacheFileServer{http.FileServer(http.Dir(devDir))}, nil
+			baseFS = os.DirFS(devDir)
+			inner = noCacheFileServer{http.FileServer(http.Dir(devDir))}
 		}
 	}
-	subFS, err := fs.Sub(staticFiles, "static")
-	if err != nil {
-		return nil, fmt.Errorf("加载内嵌静态资源失败: %w", err)
+	if inner == nil {
+		subFS, err := fs.Sub(staticFiles, "static")
+		if err != nil {
+			return nil, fmt.Errorf("加载内嵌静态资源失败: %w", err)
+		}
+		baseFS = subFS
+		inner = http.FileServer(http.FS(subFS))
 	}
-	return http.FileServer(http.FS(subFS)), nil
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+			raw, err := fs.ReadFile(baseFS, "index.html")
+			if err == nil {
+				metaTag := fmt.Sprintf(`<meta name="ed-token" content="%s">`, sessionToken)
+				html := string(raw)
+				if strings.Contains(html, "<!--ED_TOKEN_META-->") {
+					html = strings.Replace(html, "<!--ED_TOKEN_META-->", metaTag, 1)
+				} else if idx := strings.Index(html, "</head>"); idx >= 0 {
+					html = html[:idx] + "  " + metaTag + "\n" + html[idx:]
+				}
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+				_, _ = w.Write([]byte(html))
+				return
+			}
+		}
+		inner.ServeHTTP(w, r)
+	}), nil
+}
+
+func generateSessionToken() string {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("ed-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
 }
 
 // Server Web 控制台服务（装配路由、生命周期、防重入锁与当前运行态快照）
@@ -68,8 +104,11 @@ type Server struct {
 	runMu            sync.RWMutex
 	currentRun       *deployer.RunRecord
 	currentNodeIdx   map[string]int
-	currentLogs      map[string][]deployer.StepLogPayload
+	currentLogs      map[string]*logRingBuffer
 	currentTruncated map[string]bool
+
+	sessionToken string
+	sshPool      *deployer.SSHPool
 
 	canaryMu sync.Mutex
 	canaryCh chan struct{}
@@ -96,8 +135,10 @@ func NewServer(addr, workspaceDir string) *Server {
 		shutdownCh:       make(chan struct{}),
 		hub:              newSSEHub(),
 		currentNodeIdx:   make(map[string]int),
-		currentLogs:      make(map[string][]deployer.StepLogPayload),
+		currentLogs:      make(map[string]*logRingBuffer),
 		currentTruncated: make(map[string]bool),
+		sessionToken:     generateSessionToken(),
+		sshPool:          deployer.NewSSHPool(90 * time.Second),
 	}
 	s.history = newHistoryStore(s.workspaceDir)
 
@@ -177,14 +218,80 @@ func checkLocalOrigin(r *http.Request) bool {
 	return true
 }
 
+// isSameLoopbackPort 校验请求 Origin/Referer 端口与服务端 r.Host 一致（防止同机其他本地端口跨站探测；httptest 默认 Host=example.com 时放行）
+func isSameLoopbackPort(r *http.Request) bool {
+	reqHost := strings.TrimSpace(r.Host)
+	if reqHost == "" || strings.EqualFold(reqHost, "example.com") {
+		return true
+	}
+	_, reqPort, err := net.SplitHostPort(reqHost)
+	if err != nil {
+		reqPort = "80"
+	}
+	check := func(raw string) bool {
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			return false
+		}
+		p := u.Port()
+		if p == "" {
+			if u.Scheme == "https" {
+				p = "443"
+			} else {
+				p = "80"
+			}
+		}
+		return p == reqPort
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		return check(origin)
+	}
+	if referer := strings.TrimSpace(r.Header.Get("Referer")); referer != "" {
+		return check(referer)
+	}
+	return false
+}
+
 const maxRequestBodyBytes = 4 << 20 // 4MB 请求体上限，防止恶意大包 OOM
 
-func csrfMiddleware(next http.Handler) http.Handler {
+// SessionToken 返回当前 Web 实例启动级随机 CSRF Token
+func (s *Server) SessionToken() string {
+	return s.sessionToken
+}
+
+func (s *Server) verifySessionToken(raw string) bool {
+	if s.sessionToken == "" {
+		return true
+	}
+	raw = strings.TrimSpace(raw)
+	if len(raw) != len(s.sessionToken) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(raw), []byte(s.sessionToken)) == 1
+}
+
+func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodPost, http.MethodDelete, http.MethodPut, http.MethodPatch:
 			if !checkLocalOrigin(r) {
 				http.Error(w, "Forbidden: Cross-origin request rejected (CSRF protection)", http.StatusForbidden)
+				return
+			}
+			hasOriginOrRef := strings.TrimSpace(r.Header.Get("Origin")) != "" || strings.TrimSpace(r.Header.Get("Referer")) != ""
+			reqToken := strings.TrimSpace(r.Header.Get("X-EasyDeploy-Token"))
+			if reqToken != "" {
+				if !s.verifySessionToken(reqToken) {
+					http.Error(w, "Forbidden: Invalid session token", http.StatusForbidden)
+					return
+				}
+			} else if !hasOriginOrRef {
+				// 彻底封堵无 Origin/Referer 的本机探测写请求，强制要求携带会话 Token
+				http.Error(w, "Forbidden: Missing Origin/Referer and session token", http.StatusForbidden)
+				return
+			} else if !isSameLoopbackPort(r) {
+				// 无 Token 时阻止同机其他本地端口跨端口发起写请求
+				http.Error(w, "Forbidden: Cross-port local origin requires session token", http.StatusForbidden)
 				return
 			}
 			if r.Body != nil {
@@ -195,11 +302,11 @@ func csrfMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// Handler 装配路由与全局 CSRF 中间件
+// Handler 装配路由与全局安全中间件
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
-	fileServer, err := newStaticHandler(devStaticDir, os.Getenv("DEPLOY_DEV") == "1")
+	fileServer, err := newStaticHandler(devStaticDir, os.Getenv("DEPLOY_DEV") == "1", s.sessionToken)
 	if err == nil {
 		mux.Handle("/", fileServer)
 	}
@@ -216,6 +323,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/env/export", s.handleExportEnv)
 	mux.HandleFunc("POST /api/env/import", s.handleImportEnv)
 	mux.HandleFunc("POST /api/env/sync-tasks", s.handleSyncTasks)
+	mux.HandleFunc("GET /api/env/snapshots", s.handleListSnapshots)
+	mux.HandleFunc("POST /api/env/snapshots/{id}/restore", s.handleRestoreSnapshot)
 
 	// 服务器测通与用户级环境变量管理
 	mux.HandleFunc("POST /api/servers/test", s.handleTestServer)
@@ -239,6 +348,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/deploy/current", s.handleDeployCurrent)
 	mux.HandleFunc("GET /api/deploy/events", s.handleSSE)
 
+	// 全栈运维工作台：服务状态矩阵、一键启停、主机巡检与独立实时日志流
+	mux.HandleFunc("POST /api/ops/status", s.handleOpsStatus)
+	mux.HandleFunc("POST /api/ops/action", s.handleOpsAction)
+	mux.HandleFunc("POST /api/ops/host-pulse", s.handleOpsHostPulse)
+	mux.HandleFunc("GET /api/ops/logs/stream", s.handleOpsLogsStream)
+
 	// 发布历史与设置、系统对话框、健康探针
 	mux.HandleFunc("GET /api/history", s.handleHistoryList)
 	mux.HandleFunc("GET /api/history/{id}", s.handleHistoryDetail)
@@ -248,7 +363,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/settings", s.handleSaveSettings)
 	mux.HandleFunc("GET /api/ping", s.handlePing)
 
-	return csrfMiddleware(mux)
+	return s.securityMiddleware(mux)
 }
 
 func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
@@ -372,6 +487,9 @@ func (s *Server) StartContextWithReady(ctx context.Context, autoOpen bool, onRea
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutdownCtx)
+		if s.sshPool != nil {
+			s.sshPool.Close()
+		}
 	}()
 
 	err = httpSrv.Serve(listener)

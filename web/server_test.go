@@ -40,6 +40,8 @@ func doJSONReq(t *testing.T, h http.Handler, method, target string, body any, or
 	req.Header.Set("Content-Type", "application/json")
 	if origin != "" {
 		req.Header.Set("Origin", origin)
+	} else if method != http.MethodGet && method != http.MethodHead {
+		req.Header.Set("Origin", "http://127.0.0.1:8080")
 	}
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -563,7 +565,7 @@ func TestSecurityWriteLockLogTailAndHistoryPrune(t *testing.T) {
 		col.observe(ev)
 	}
 	srv.runMu.RLock()
-	liveLogs := srv.currentLogs["t1:srv1"]
+	liveLogs := srv.currentLogs["t1:srv1"].Slice()
 	srv.runMu.RUnlock()
 	if len(liveLogs) != maxStepLogsPerNode || liveLogs[0].Text != "line-51" || liveLogs[len(liveLogs)-1].Text != "line-2050" {
 		t.Fatalf("unexpected live tail logs: len=%d first=%q last=%q", len(liveLogs), liveLogs[0].Text, liveLogs[len(liveLogs)-1].Text)
@@ -967,12 +969,18 @@ func TestV24NewEndpoints_ProdGuardPreflightSyncMergeAndHistoryExport(t *testing.
 	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "t-echo") {
 		t.Fatalf("expected t-echo synced to default env: %s", rr.Body.String())
 	}
+	var syncedDef config.EnvConfig
+	_ = json.Unmarshal(rr.Body.Bytes(), &syncedDef)
 
 	// 5. 合并导入保留已有服务器与本地目录
 	defCfg := config.DefaultEnvConfig("default", "默认", config.EnvLevelTest)
+	defCfg.Revision = syncedDef.Revision
 	defCfg.Servers = []config.ServerConfig{{ID: "keep-s1", Name: "保留机", Host: "10.0.0.1", Username: "root", Password: "p"}}
 	defCfg.Tasks = []config.TaskConfig{{ID: "t-echo", Name: "old", WorkDir: `D:\local-keep`, ServerIDs: []string{"keep-s1"}}}
-	_ = doJSONReq(t, h, http.MethodPut, "/api/env?env=default", defCfg, "")
+	rr = doJSONReq(t, h, http.MethodPut, "/api/env?env=default", defCfg, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("PUT default env failed: %d %s", rr.Code, rr.Body.String())
+	}
 
 	impCfg := config.DefaultEnvConfig("default", "外部", config.EnvLevelTest)
 	impCfg.Tasks = []config.TaskConfig{{

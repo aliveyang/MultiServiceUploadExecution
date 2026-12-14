@@ -380,10 +380,17 @@ func (s *Server) startPlanAsync(plan *deployer.RunPlan) error {
 		return fmt.Errorf("当前已有发布任务正在执行，请等待完成或先中止")
 	}
 
+	envLock, lockErr := config.AcquireEnvDeployLock(s.workspaceDir, plan.EnvID)
+	if lockErr != nil {
+		s.isDeploying.Store(false)
+		return lockErr
+	}
+
 	s.deployMu.Lock()
 	select {
 	case <-s.shutdownCh:
 		s.deployMu.Unlock()
+		envLock.Release()
 		s.isDeploying.Store(false)
 		return fmt.Errorf("发布台正在关闭，无法启动新发布任务")
 	default:
@@ -402,10 +409,13 @@ func (s *Server) startPlanAsync(plan *deployer.RunPlan) error {
 	s.runMu.Lock()
 	s.currentRun = nil
 	s.currentNodeIdx = make(map[string]int)
-	s.currentLogs = make(map[string][]deployer.StepLogPayload)
+	s.currentLogs = make(map[string]*logRingBuffer)
 	s.currentTruncated = make(map[string]bool)
 	s.runMu.Unlock()
 
+	if plan.SSHPool == nil {
+		plan.SSHPool = s.sshPool
+	}
 	plan.OnEvent = func(ev deployer.RunEvent) {
 		s.recordRunEvent(ev)
 		collector.observe(ev)
@@ -438,6 +448,7 @@ func (s *Server) startPlanAsync(plan *deployer.RunPlan) error {
 			s.deployMu.Unlock()
 			cancel()
 			s.history.end(collector)
+			envLock.Release()
 			s.isDeploying.Store(false)
 			if s.OnRunFinished != nil && finalSnap != nil {
 				go s.OnRunFinished(finalSnap)
@@ -540,10 +551,15 @@ func (s *Server) recordRunEvent(ev deployer.RunEvent) {
 		}
 	case deployer.EventStepLog:
 		if p, ok := ev.Payload.(deployer.StepLogPayload); ok {
-			if len(s.currentLogs[p.NodeKey]) >= maxStepLogsPerNode {
+			rb := s.currentLogs[p.NodeKey]
+			if rb == nil {
+				rb = newLogRingBuffer(maxStepLogsPerNode)
+				s.currentLogs[p.NodeKey] = rb
+			}
+			rb.Append(p)
+			if rb.Truncated() {
 				s.currentTruncated[p.NodeKey] = true
 			}
-			s.currentLogs[p.NodeKey] = appendCappedLogs(s.currentLogs[p.NodeKey], p, maxStepLogsPerNode)
 		}
 	}
 }
@@ -567,8 +583,8 @@ func (s *Server) handleDeployCurrent(w http.ResponseWriter, r *http.Request) {
 	s.runMu.RLock()
 	runSnap := s.currentRun.Clone()
 	logsSnap := make(map[string][]deployer.StepLogPayload, len(s.currentLogs))
-	for k, v := range s.currentLogs {
-		logsSnap[k] = append([]deployer.StepLogPayload(nil), v...)
+	for k, rb := range s.currentLogs {
+		logsSnap[k] = rb.Slice()
 	}
 	truncSnap := make(map[string]bool, len(s.currentTruncated))
 	for k, v := range s.currentTruncated {
@@ -580,6 +596,7 @@ func (s *Server) handleDeployCurrent(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"running":        s.isDeploying.Load(),
+		"seq":            s.hub.CurrentSeq(),
 		"run":            runSnap,
 		"logs":           logsSnap,
 		"truncatedNodes": truncSnap,
@@ -785,16 +802,17 @@ func buildRunPlanFromRequest(cfg *config.EnvConfig, envID string, req deployRequ
 	}
 
 	return &deployer.RunPlan{
-		RunID:      deployer.NewRunID(),
-		EnvID:      envID,
-		EnvName:    cfg.Meta.Name,
-		EnvLevel:   cfg.Meta.Level,
-		EnvVars:    cfg.Variables,
-		Note:       strings.TrimSpace(req.Note),
-		Trigger:    "web",
-		Strategy:   strategyNorm,
-		Stages:     stages,
-		MaxWorkers: maxWorkers,
-		Overrides:  overridesCopy,
+		RunID:        deployer.NewRunID(),
+		EnvID:        envID,
+		EnvName:      cfg.Meta.Name,
+		EnvLevel:     cfg.Meta.Level,
+		EnvVars:      cfg.Variables,
+		SecretValues: config.CollectSecretValues(cfg),
+		Note:         strings.TrimSpace(req.Note),
+		Trigger:      "web",
+		Strategy:     strategyNorm,
+		Stages:       stages,
+		MaxWorkers:   maxWorkers,
+		Overrides:    overridesCopy,
 	}, nil
 }

@@ -119,6 +119,7 @@ function renderSidebar() {
 
   side.innerHTML = `
     ${navItem('tasks', IC.rocket, '发布台', tasksCnt)}
+    ${navItem('ops', IC.terminal || IC.server, '运维台', null)}
     ${navItem('servers', IC.server, '服务器池', srvsCnt)}
     ${navItem('history', IC.clock, '发布历史', null)}
     <div class="nav-spacer"></div>
@@ -141,6 +142,13 @@ function renderCurrentView() {
   }
   switch (currentPage) {
     case 'tasks':     renderTasksView(root); break;
+    case 'ops':
+      if (window.EasyDeployOps && typeof window.EasyDeployOps.renderOpsWorkbench === 'function') {
+        window.EasyDeployOps.renderOpsWorkbench(root);
+      } else {
+        root.innerHTML = `<div class="page"><div class="card" style="padding:24px">正在加载运维工作台模块…</div></div>`;
+      }
+      break;
     case 'servers':   renderServersView(root); break;
     case 'history':   renderHistoryView(root); break;
     case 'settings':  renderSettingsView(root); break;
@@ -217,7 +225,7 @@ async function bootstrap() {
     const hashPage = (location.hash || '').replace(/^#\/?/, '');
     if (curRes && curRes.running) {
       currentPage = 'execution';
-    } else if (['tasks', 'servers', 'history', 'settings', 'execution'].includes(hashPage)) {
+    } else if (['tasks', 'ops', 'servers', 'history', 'settings', 'execution'].includes(hashPage)) {
       currentPage = hashPage;
     }
 

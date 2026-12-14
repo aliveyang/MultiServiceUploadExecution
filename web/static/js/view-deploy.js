@@ -96,12 +96,10 @@ function openDeployConfirmDrawer(opts) {
         <input type="checkbox" class="cf-step-chk" data-tid="${esc(t.id)}" value="${esc(st.id)}" checked>
       </label>`).join('');
 
+    const maxWave = Math.max(3, Math.min(targetTasks.length, 10));
+    const waveOptions = Array.from({ length: maxWave }, (_, idx) => `<option value="${idx + 1}"${idx === 0 ? ' selected' : ''}>第 ${idx + 1} 批</option>`).join('');
     const waveSelect = canCustomWave
-      ? `<select class="select cf-wave-sel" data-tid="${esc(t.id)}" style="height:26px;width:96px;font-size:12px">
-           <option value="1" selected>第 1 批</option>
-           <option value="2">第 2 批</option>
-           <option value="3">第 3 批</option>
-         </select>`
+      ? `<select class="select cf-wave-sel" data-tid="${esc(t.id)}" style="height:26px;width:96px;font-size:12px">${waveOptions}</select>`
       : '';
 
     return `
@@ -886,6 +884,15 @@ function assignInitialLogSeqs(logsMap) {
 }
 
 let sseHasOpenedOnce = false;
+let sseLastAppliedSeq = 0;
+
+function isStaleSSEEvent(ev) {
+  const idNum = Number(ev && ev.lastEventId);
+  if (!Number.isFinite(idNum) || idNum <= 0) return false;
+  if (idNum <= sseLastAppliedSeq) return true;
+  sseLastAppliedSeq = idNum;
+  return false;
+}
 
 function ensureSSE() {
   if (state.es) return;
@@ -898,6 +905,7 @@ function ensureSSE() {
     if (isReconnect && !state.viewingHistory) {
       try {
         const cur = await API.currentDeploy();
+        if (cur && cur.seq) sseLastAppliedSeq = Math.max(sseLastAppliedSeq, Number(cur.seq) || 0);
         if (cur && cur.run && !state.viewingHistory) {
           state.run = cur.run;
           state.runLogs = cur.logs || {};
@@ -912,6 +920,7 @@ function ensureSSE() {
   es.onerror = () => { state.esConnected = false; if (currentPage === 'execution') queueExecRender(); };
 
   es.addEventListener('run_started', ev => {
+    if (isStaleSSEEvent(ev)) return;
     const rec = safeJSON(ev.data);
     if (!rec) return;
     if (state.viewingHistory) return;
@@ -925,6 +934,7 @@ function ensureSSE() {
   });
 
   es.addEventListener('node_started', ev => {
+    if (isStaleSSEEvent(ev)) return;
     const p = safeJSON(ev.data);
     if (!p || !state.run || state.viewingHistory) return;
     const n = (state.run.nodes || []).find(x => x.nodeKey === p.nodeKey);
@@ -933,6 +943,7 @@ function ensureSSE() {
   });
 
   es.addEventListener('step_started', ev => {
+    if (isStaleSSEEvent(ev)) return;
     const p = safeJSON(ev.data);
     if (!p || !state.run || state.viewingHistory) return;
     const n = (state.run.nodes || []).find(x => x.nodeKey === p.nodeKey);
@@ -944,6 +955,7 @@ function ensureSSE() {
   });
 
   es.addEventListener('step_progress', ev => {
+    if (isStaleSSEEvent(ev)) return;
     const p = safeJSON(ev.data);
     if (!p || state.viewingHistory) return;
     state.runProgress[p.nodeKey + ':' + p.stepId] = p;
@@ -951,6 +963,7 @@ function ensureSSE() {
   });
 
   es.addEventListener('step_log', ev => {
+    if (isStaleSSEEvent(ev)) return;
     const p = safeJSON(ev.data);
     if (!p || state.viewingHistory) return;
     p._seq = ++nextLogSeq;
@@ -964,6 +977,7 @@ function ensureSSE() {
   });
 
   es.addEventListener('step_finished', ev => {
+    if (isStaleSSEEvent(ev)) return;
     const p = safeJSON(ev.data);
     if (!p || !state.run || state.viewingHistory) return;
     const n = (state.run.nodes || []).find(x => x.nodeKey === p.nodeKey);
@@ -1003,6 +1017,7 @@ function ensureSSE() {
   });
 
   es.addEventListener('node_finished', ev => {
+    if (isStaleSSEEvent(ev)) return;
     const p = safeJSON(ev.data);
     if (!p || !state.run || state.viewingHistory) return;
     const n = (state.run.nodes || []).find(x => x.nodeKey === p.nodeKey);
@@ -1018,6 +1033,7 @@ function ensureSSE() {
   });
 
   es.addEventListener('run_finished', ev => {
+    if (isStaleSSEEvent(ev)) return;
     const rec = safeJSON(ev.data);
     if (!rec || state.viewingHistory) return;
     state.run = rec;

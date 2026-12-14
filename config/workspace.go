@@ -111,7 +111,7 @@ func ListEnvs(wsDir string) ([]EnvSummary, error) {
 			continue
 		}
 		name := entry.Name()
-		if strings.HasPrefix(name, ".") || strings.EqualFold(name, SettingsFileName) || strings.EqualFold(name, TemplatesFileName) {
+		if strings.HasPrefix(name, ".") || strings.EqualFold(name, SettingsFileName) || strings.EqualFold(name, TemplatesFileName) || strings.HasSuffix(strings.ToLower(name), SecretsFileSuffix) {
 			continue
 		}
 		if strings.ToLower(filepath.Ext(name)) != ".json" {
@@ -242,5 +242,6 @@ func DeleteEnv(wsDir, id string) error {
 	if err := os.Remove(p); err != nil {
 		return fmt.Errorf("删除环境文件失败: %w", err)
 	}
+	_ = os.Remove(SecretsPathForEnvFile(p))
 	return nil
 }

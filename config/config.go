@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -100,13 +101,17 @@ type StepConfig struct {
 	Exclude            []string `json:"exclude,omitempty"`
 	CleanRemote        bool     `json:"cleanRemote,omitempty"`
 	BackupRemote       bool     `json:"backupRemote,omitempty"`
-	BackupKeep         int      `json:"backupKeep,omitempty"`   // 保留最近 N 份备份（0 表示不自动清理）
-	TransferMode       string   `json:"transferMode,omitempty"` // sftp | archive | incremental
-	RollbackBackupPath string   `json:"-"`                      // 内部回滚步骤使用的远端备份路径
+	BackupKeep         int      `json:"backupKeep,omitempty"`       // 保留最近 N 份备份（0 表示不自动清理）
+	TransferMode       string   `json:"transferMode,omitempty"`     // sftp | archive | incremental
+	UploadTimeoutSec   int      `json:"uploadTimeoutSec,omitempty"` // 上传/回滚步骤总超时（秒，默认 1800）
+	StallTimeoutSec    int      `json:"stallTimeoutSec,omitempty"`  // 上传零进展停滞超时（秒，默认 90）
+	VerifyHash         bool     `json:"verifyHash,omitempty"`       // 增量模式是否启用远端 sha256 校验防时钟偏差
+	RollbackBackupPath string   `json:"-"`                          // 内部回滚步骤使用的远端备份路径
 
 	// remote_cmd 失败兜底与环境加载配置
 	OnFailCommand string `json:"onFailCommand,omitempty"`
-	LoadProfile   *bool  `json:"loadProfile,omitempty"` // 缺省 true：远端命令执行前自动加载 profile 环境
+	LoadProfile   *bool  `json:"loadProfile,omitempty"`  // 缺省 true：远端命令执行前自动加载 profile 环境
+	RollbackHook  bool   `json:"rollbackHook,omitempty"` // 显式标记参与回滚后置执行（remote_cmd / health_check）
 
 	// health_check 字段
 	CheckMode   string `json:"checkMode,omitempty"`   // tcp | http
@@ -131,17 +136,43 @@ func (s *StepConfig) IsLoadProfile() bool {
 	return s.LoadProfile == nil || *s.LoadProfile
 }
 
-// TaskConfig 发布任务（可绑定多台目标服务器，包含有序积木步骤流）
+// 日志流采集模式常量
+const (
+	LogModeFile    = "file"
+	LogModeSystemd = "systemd"
+	LogModeDocker  = "docker"
+)
+
+// LogSourceConfig 服务关联的实时日志源配置
+type LogSourceConfig struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Mode   string `json:"mode"`            // file | systemd | docker
+	Target string `json:"target"`          // 文件路径 / systemd unit / docker 容器名
+	Lines  int    `json:"lines,omitempty"` // 初始回溯行数（默认 200）
+}
+
+// TaskOpsConfig 任务挂载的服务运维画像（与发布任务共享服务器/变量/健康探活上下文）
+type TaskOpsConfig struct {
+	LogSources     []LogSourceConfig `json:"logSources,omitempty"`
+	StatusCommand  string            `json:"statusCommand,omitempty"`
+	StartCommand   string            `json:"startCommand,omitempty"`
+	StopCommand    string            `json:"stopCommand,omitempty"`
+	RestartCommand string            `json:"restartCommand,omitempty"`
+}
+
+// TaskConfig 发布任务（可绑定多台目标服务器，包含有序积木步骤流与可选运维画像）
 type TaskConfig struct {
-	ID             string       `json:"id"`
-	Name           string       `json:"name"`
-	Description    string       `json:"description,omitempty"`
-	Category       string       `json:"category,omitempty"` // java | web | docker | script
-	Tags           []string     `json:"tags,omitempty"`
-	DeployStrategy string       `json:"deployStrategy,omitempty"` // parallel | rolling | canary
-	WorkDir        string       `json:"workDir,omitempty"`        // 任务默认本地工作目录
-	ServerIDs      []string     `json:"serverIds"`
-	Steps          []StepConfig `json:"steps"`
+	ID             string         `json:"id"`
+	Name           string         `json:"name"`
+	Description    string         `json:"description,omitempty"`
+	Category       string         `json:"category,omitempty"` // java | web | docker | script
+	Tags           []string       `json:"tags,omitempty"`
+	DeployStrategy string         `json:"deployStrategy,omitempty"` // parallel | rolling | canary
+	WorkDir        string         `json:"workDir,omitempty"`        // 任务默认本地工作目录
+	ServerIDs      []string       `json:"serverIds"`
+	Steps          []StepConfig   `json:"steps"`
+	Ops            *TaskOpsConfig `json:"ops,omitempty"`
 }
 
 // PresetStage 组合内的执行波次（波次间串行，波次内并行）
@@ -159,12 +190,26 @@ type PresetConfig struct {
 
 // EnvConfig 单个环境的完整配置（workspaces/<env>.json）
 type EnvConfig struct {
-	Version   int               `json:"version"`
-	Meta      EnvMeta           `json:"meta"`
-	Variables map[string]string `json:"variables,omitempty"`
-	Servers   []ServerConfig    `json:"servers"`
-	Tasks     []TaskConfig      `json:"tasks"`
-	Presets   []PresetConfig    `json:"presets,omitempty"`
+	Version       int               `json:"version"`
+	Revision      int64             `json:"revision,omitempty"` // 乐观锁递增版本号，防多标签页静默覆盖
+	Meta          EnvMeta           `json:"meta"`
+	Variables     map[string]string `json:"variables,omitempty"`
+	SecretVarKeys []string          `json:"secretVarKeys,omitempty"` // 标记为敏感的环境变量键名（值独立存于 secrets.json）
+	Servers       []ServerConfig    `json:"servers"`
+	Tasks         []TaskConfig      `json:"tasks"`
+	Presets       []PresetConfig    `json:"presets,omitempty"`
+}
+
+// SecretVarKeySet 返回敏感环境变量键名集合
+func (c *EnvConfig) SecretVarKeySet() map[string]bool {
+	set := make(map[string]bool, len(c.SecretVarKeys))
+	for _, k := range c.SecretVarKeys {
+		k = strings.TrimSpace(k)
+		if k != "" {
+			set[k] = true
+		}
+	}
+	return set
 }
 
 // FindServer 按 ID 查找服务器
@@ -304,6 +349,24 @@ func ValidateAndNormalize(cfg *EnvConfig) error {
 			cfg.Variables = cleanVars
 		} else {
 			cfg.Variables = nil
+		}
+	}
+	if len(cfg.SecretVarKeys) > 0 {
+		seenSecret := make(map[string]bool, len(cfg.SecretVarKeys))
+		cleanSecretKeys := make([]string, 0, len(cfg.SecretVarKeys))
+		for _, k := range cfg.SecretVarKeys {
+			tk := strings.TrimSpace(k)
+			if tk == "" || seenSecret[tk] {
+				continue
+			}
+			seenSecret[tk] = true
+			cleanSecretKeys = append(cleanSecretKeys, tk)
+		}
+		sort.Strings(cleanSecretKeys)
+		if len(cleanSecretKeys) > 0 {
+			cfg.SecretVarKeys = cleanSecretKeys
+		} else {
+			cfg.SecretVarKeys = nil
 		}
 	}
 
@@ -563,17 +626,22 @@ func cloneEnvConfig(cfg *EnvConfig) *EnvConfig {
 		return nil
 	}
 	cp := &EnvConfig{
-		Version: cfg.Version,
-		Meta:    cfg.Meta,
-		Servers: make([]ServerConfig, len(cfg.Servers)),
-		Tasks:   make([]TaskConfig, len(cfg.Tasks)),
-		Presets: make([]PresetConfig, len(cfg.Presets)),
+		Version:  cfg.Version,
+		Revision: cfg.Revision,
+		Meta:     cfg.Meta,
+		Servers:  make([]ServerConfig, len(cfg.Servers)),
+		Tasks:    make([]TaskConfig, len(cfg.Tasks)),
+		Presets:  make([]PresetConfig, len(cfg.Presets)),
 	}
 	if cfg.Variables != nil {
 		cp.Variables = make(map[string]string, len(cfg.Variables))
 		for k, v := range cfg.Variables {
 			cp.Variables[k] = v
 		}
+	}
+	if cfg.SecretVarKeys != nil {
+		cp.SecretVarKeys = make([]string, len(cfg.SecretVarKeys))
+		copy(cp.SecretVarKeys, cfg.SecretVarKeys)
 	}
 	copy(cp.Servers, cfg.Servers)
 	for i := range cp.Servers {
@@ -604,6 +672,14 @@ func cloneEnvConfig(cfg *EnvConfig) *EnvConfig {
 				}
 				dstT.Steps[j] = dstSt
 			}
+		}
+		if srcT.Ops != nil {
+			opsCp := *srcT.Ops
+			if srcT.Ops.LogSources != nil {
+				opsCp.LogSources = make([]LogSourceConfig, len(srcT.Ops.LogSources))
+				copy(opsCp.LogSources, srcT.Ops.LogSources)
+			}
+			dstT.Ops = &opsCp
 		}
 		cp.Tasks[i] = dstT
 	}
@@ -638,6 +714,11 @@ func ExpandEnvVariables(cfg *EnvConfig) *EnvConfig {
 		sv.Password = expandEnv(sv.Password)
 		sv.Passphrase = expandEnv(sv.Passphrase)
 		sv.PrivateKeyPath = expandEnv(sv.PrivateKeyPath)
+	}
+	for _, k := range cp.SecretVarKeys {
+		if v, ok := cp.Variables[k]; ok && v != "" {
+			cp.Variables[k] = expandEnv(v)
+		}
 	}
 	ResolveJumpServers(cp)
 	return cp
@@ -703,7 +784,7 @@ func expandEnv(val string) string {
 	})
 }
 
-// MaskConfig 返回脱敏后的配置深拷贝副本，将非空密码与私钥口令替换为 SecretMask
+// MaskConfig 返回脱敏后的配置深拷贝副本，将非空密码、私钥口令与敏感环境变量值替换为 SecretMask
 func MaskConfig(cfg *EnvConfig) *EnvConfig {
 	if cfg == nil {
 		return nil
@@ -718,10 +799,15 @@ func MaskConfig(cfg *EnvConfig) *EnvConfig {
 			sv.Passphrase = SecretMask
 		}
 	}
+	for _, k := range cp.SecretVarKeys {
+		if v, ok := cp.Variables[k]; ok && v != "" {
+			cp.Variables[k] = SecretMask
+		}
+	}
 	return cp
 }
 
-// SanitizeForExport 返回彻底剥离敏感凭据的导出副本（保留服务器地址与任务编排，清空密码/口令）
+// SanitizeForExport 返回彻底剥离敏感凭据的导出副本（保留服务器地址、任务编排与敏感变量键名，清空密码/口令/敏感变量值）
 func SanitizeForExport(cfg *EnvConfig) *EnvConfig {
 	if cfg == nil {
 		return nil
@@ -731,11 +817,16 @@ func SanitizeForExport(cfg *EnvConfig) *EnvConfig {
 		cp.Servers[i].Password = ""
 		cp.Servers[i].Passphrase = ""
 	}
+	for _, k := range cp.SecretVarKeys {
+		if _, ok := cp.Variables[k]; ok {
+			cp.Variables[k] = ""
+		}
+	}
 	return cp
 }
 
 // MergePreservingSecrets 合并前端提交配置与原磁盘配置：
-// 当 incoming 某台服务器的密码/口令为 SecretMask 时，保留 orig 中对应的真实值（包含 ${ENV} 占位符）
+// 当 incoming 的密码/口令或敏感环境变量值为 SecretMask 时，保留 orig 中对应的真实值（包含 ${ENV} 占位符）
 func MergePreservingSecrets(orig, incoming *EnvConfig) *EnvConfig {
 	if incoming == nil {
 		return nil
@@ -765,10 +856,25 @@ func MergePreservingSecrets(orig, incoming *EnvConfig) *EnvConfig {
 			}
 		}
 	}
+	if incoming.Variables != nil {
+		secretSet := incoming.SecretVarKeySet()
+		for _, k := range orig.SecretVarKeys {
+			secretSet[k] = true
+		}
+		for k, v := range incoming.Variables {
+			if v == SecretMask && secretSet[k] {
+				if origVal, ok := orig.Variables[k]; ok {
+					incoming.Variables[k] = origVal
+				} else {
+					incoming.Variables[k] = ""
+				}
+			}
+		}
+	}
 	return incoming
 }
 
-// LoadRawEnvConfig 从磁盘读取并校验环境配置（不展开 ${ENV} 占位符，用于 Web 编辑与展示）
+// LoadRawEnvConfig 从磁盘读取并校验环境配置（合并 secrets.json，不展开 ${ENV} 占位符，用于 Web 编辑与展示）
 func LoadRawEnvConfig(filePath string) (*EnvConfig, error) {
 	data, err := os.ReadFile(filePath)
 	if err != nil {
@@ -778,8 +884,48 @@ func LoadRawEnvConfig(filePath string) (*EnvConfig, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("解析配置文件 %q 失败: %w", filePath, err)
 	}
+
+	secretsPath := SecretsPathForEnvFile(filePath)
+	sec, secErr := LoadSecretsFile(secretsPath)
+	if secErr != nil {
+		return nil, secErr
+	}
+
+	needsMigration := false
+	for i := range cfg.Servers {
+		sv := &cfg.Servers[i]
+		if sv.Password != "" || sv.Passphrase != "" {
+			needsMigration = true
+		}
+		if sSec, ok := sec.Servers[sv.ID]; ok {
+			if sSec.Password != "" {
+				sv.Password = sSec.Password
+			}
+			if sSec.Passphrase != "" {
+				sv.Passphrase = sSec.Passphrase
+			}
+		}
+	}
+	if len(cfg.SecretVarKeys) > 0 {
+		if cfg.Variables == nil {
+			cfg.Variables = map[string]string{}
+		}
+		for _, k := range cfg.SecretVarKeys {
+			if cfg.Variables[k] != "" {
+				needsMigration = true
+			}
+			if v, ok := sec.Variables[k]; ok && v != "" {
+				cfg.Variables[k] = v
+			}
+		}
+	}
+
 	if err := ValidateAndNormalize(&cfg); err != nil {
 		return nil, fmt.Errorf("配置校验失败: %w", err)
+	}
+	if needsMigration {
+		// 静默将旧版主配置中的明文凭据迁移至独立的 secrets.json（迁移失败不阻断读取）
+		_ = saveEnvConfigInternal(filePath, &cfg, false)
 	}
 	return &cfg, nil
 }
@@ -795,6 +941,10 @@ func LoadEnvConfig(filePath string) (*EnvConfig, error) {
 
 // writeJSONAtomic 以不转义 HTML 的缩进 JSON 格式通过临时文件原子写入目标路径
 func writeJSONAtomic(filePath, tmpPattern string, v any) error {
+	return writeJSONAtomicWithPerm(filePath, tmpPattern, v, 0644)
+}
+
+func writeJSONAtomicWithPerm(filePath, tmpPattern string, v any, perm os.FileMode) error {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
@@ -822,6 +972,7 @@ func writeJSONAtomic(filePath, tmpPattern string, v any) error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("关闭临时配置文件失败: %w", err)
 	}
+	_ = os.Chmod(tmpPath, perm)
 	if err := os.Rename(tmpPath, filePath); err != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("原子替换配置文件失败: %w", err)
@@ -829,11 +980,55 @@ func writeJSONAtomic(filePath, tmpPattern string, v any) error {
 	return nil
 }
 
-// SaveEnvConfig 校验并通过临时文件原子写入磁盘，避免意外中断导致配置文件损坏
+// SaveEnvConfig 校验并通过临时文件原子写入磁盘（敏感凭据自动隔离至 <env>.secrets.json，主配置可安全入 Git）
 func SaveEnvConfig(filePath string, cfg *EnvConfig) error {
+	return saveEnvConfigInternal(filePath, cfg, true)
+}
+
+func saveEnvConfigInternal(filePath string, cfg *EnvConfig, touchUpdatedAt bool) error {
 	if err := ValidateAndNormalize(cfg); err != nil {
 		return err
 	}
-	cfg.Meta.UpdatedAt = time.Now().UnixMilli()
-	return writeJSONAtomic(filePath, ".env-*.tmp", cfg)
+	if touchUpdatedAt {
+		cfg.Meta.UpdatedAt = time.Now().UnixMilli()
+	}
+
+	publicCfg := cloneEnvConfig(cfg)
+	sec := &EnvSecrets{
+		Version:   1,
+		Servers:   make(map[string]ServerSecret),
+		Variables: make(map[string]string),
+	}
+	for i := range publicCfg.Servers {
+		sv := &publicCfg.Servers[i]
+		if sv.Password != "" || sv.Passphrase != "" {
+			sec.Servers[sv.ID] = ServerSecret{
+				Password:   sv.Password,
+				Passphrase: sv.Passphrase,
+			}
+			sv.Password = ""
+			sv.Passphrase = ""
+		}
+	}
+	for _, k := range publicCfg.SecretVarKeys {
+		if v, ok := publicCfg.Variables[k]; ok {
+			if v != "" {
+				sec.Variables[k] = v
+			}
+			publicCfg.Variables[k] = ""
+		}
+	}
+
+	secretsPath := SecretsPathForEnvFile(filePath)
+	_, existingSecErr := os.Stat(secretsPath)
+	if sec.HasAnySecret() || existingSecErr == nil {
+		if err := SaveSecretsAtomic(secretsPath, sec); err != nil {
+			return err
+		}
+	}
+	if err := writeJSONAtomic(filePath, ".env-*.tmp", publicCfg); err != nil {
+		return err
+	}
+	EnsureWorkspacesGitignore(filepath.Dir(filePath))
+	return nil
 }

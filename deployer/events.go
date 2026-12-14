@@ -74,6 +74,14 @@ type TaskOverrideRecord struct {
 	SkipStepIDs []string `json:"skipStepIds,omitempty"`
 }
 
+// GitMetadata 本机工作目录 Git 发布溯源元信息
+type GitMetadata struct {
+	Branch      string `json:"branch,omitempty"`
+	Commit      string `json:"commit,omitempty"`
+	ShortCommit string `json:"shortCommit,omitempty"`
+	Dirty       bool   `json:"dirty,omitempty"`
+}
+
 // RunRecord 单次发布的完整结构化记录（用于实时观测与历史回看）
 type RunRecord struct {
 	ID            string                        `json:"id"`
@@ -84,6 +92,7 @@ type RunRecord struct {
 	Trigger       string                        `json:"trigger,omitempty"`    // web | cli | retry | rollback
 	Strategy      string                        `json:"strategy,omitempty"`   // parallel | rolling | canary
 	RollbackOf    string                        `json:"rollbackOf,omitempty"` // 回滚来源批次 ID
+	GitMeta       *GitMetadata                  `json:"gitMeta,omitempty"`
 	CanaryPaused  bool                          `json:"canaryPaused,omitempty"`
 	CanaryMessage string                        `json:"canaryMessage,omitempty"`
 	Start         time.Time                     `json:"start"`
@@ -102,6 +111,10 @@ func (r *RunRecord) Clone() *RunRecord {
 		return nil
 	}
 	cp := *r
+	if r.GitMeta != nil {
+		gm := *r.GitMeta
+		cp.GitMeta = &gm
+	}
 	if r.Overrides != nil {
 		cp.Overrides = make(map[string]TaskOverrideRecord, len(r.Overrides))
 		for k, v := range r.Overrides {

@@ -83,6 +83,13 @@ func runCLI(ctx context.Context, args []string) int {
 		return 2
 	}
 
+	envLock, lockErr := config.AcquireEnvDeployLock(wsDir, envID)
+	if lockErr != nil {
+		fmt.Fprintf(os.Stderr, "[ERROR] %v\n", lockErr)
+		return 1
+	}
+	defer envLock.Release()
+
 	var logMu sync.Mutex
 	logs := make(map[string][]deployer.StepLogPayload)
 	plan.OnEvent = func(ev deployer.RunEvent) {
@@ -220,6 +227,7 @@ func buildCLIRunPlan(cfg *config.EnvConfig, envID, presetID, tasksCSV, strategy,
 		EnvName:       cfg.Meta.Name,
 		EnvLevel:      cfg.Meta.Level,
 		EnvVars:       cfg.Variables,
+		SecretValues:  config.CollectSecretValues(cfg),
 		WorkspaceRoot: wsRoot,
 		Note:          strings.TrimSpace(note),
 		Trigger:       "cli",

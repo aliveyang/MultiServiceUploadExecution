@@ -14,10 +14,12 @@ import (
 	"multi-service-deploy/logger"
 )
 
-// 命令步骤默认超时时间（秒）
+// 命令与传输步骤默认超时时间（秒）
 const (
 	DefaultLocalCmdTimeoutSec  = 600
 	DefaultRemoteCmdTimeoutSec = 300
+	DefaultUploadTimeoutSec    = 1800
+	DefaultStallTimeoutSec     = 90
 )
 
 // PlanTask 单个任务在本次运行中的执行计划
@@ -37,6 +39,7 @@ type RunPlan struct {
 	EnvName            string
 	EnvLevel           string
 	EnvVars            map[string]string
+	SecretValues       []string
 	WorkspaceRoot      string
 	Note               string
 	Trigger            string
@@ -48,6 +51,7 @@ type RunPlan struct {
 	Overrides          map[string]TaskOverrideRecord
 	OnEvent            func(RunEvent)
 	WaitCanaryContinue func(context.Context, CanaryWaitingPayload) error
+	SSHPool            *SSHPool
 }
 
 type runExecContext struct {
@@ -55,6 +59,8 @@ type runExecContext struct {
 	envName       string
 	envLevel      string
 	envVars       map[string]string
+	redactor      *config.SecretRedactor
+	sshPool       *SSHPool
 	workspaceRoot string
 	runID         string
 }
@@ -120,11 +126,19 @@ func ExecutePlan(ctx context.Context, plan *RunPlan) (*RunRecord, error) {
 		envName:       plan.EnvName,
 		envLevel:      plan.EnvLevel,
 		envVars:       plan.EnvVars,
+		redactor:      config.NewSecretRedactor(plan.SecretValues),
+		sshPool:       plan.SSHPool,
 		workspaceRoot: plan.WorkspaceRoot,
 		runID:         runID,
 	}
 
 	startTime := time.Now()
+	var gitDir string
+	if strings.TrimSpace(plan.WorkspaceRoot) != "" {
+		gitDir = strings.TrimSpace(plan.WorkspaceRoot)
+	} else if len(plan.Stages) > 0 && len(plan.Stages[0]) > 0 {
+		gitDir = strings.TrimSpace(plan.Stages[0][0].Task.WorkDir)
+	}
 	rec := &RunRecord{
 		ID:         runID,
 		EnvID:      plan.EnvID,
@@ -134,6 +148,7 @@ func ExecutePlan(ctx context.Context, plan *RunPlan) (*RunRecord, error) {
 		Trigger:    trigger,
 		Strategy:   strategy,
 		RollbackOf: strings.TrimSpace(plan.RollbackOf),
+		GitMeta:    DetectLocalGitMeta(gitDir),
 		Start:      startTime,
 		Overrides:  overridesCopy,
 		Nodes:      make([]NodeRecord, 0),
@@ -600,18 +615,35 @@ func runSingleNode(ctx context.Context, np nodePlan, execCtx runExecContext, upd
 	emit(EventNodeStarted, NodeStartedPayload{NodeKey: nodeKey})
 
 	var sshClient *SSHClient
+	var pooledConn *PooledSSHConn
 	var uploader *SFTPUploader
 	defer func() {
 		if uploader != nil {
 			_ = uploader.Close()
 		}
-		if sshClient != nil {
+		if pooledConn != nil {
+			pooledConn.Release()
+		} else if sshClient != nil {
 			_ = sshClient.Close()
 		}
 	}()
 
 	ensureSSH := func() (*SSHClient, error) {
-		if sshClient != nil {
+		if sshClient != nil && sshClient.IsAlive() {
+			return sshClient, nil
+		}
+		if pooledConn != nil {
+			pooledConn.Invalidate()
+			pooledConn = nil
+			sshClient = nil
+		}
+		if execCtx.sshPool != nil {
+			pc, err := execCtx.sshPool.Acquire(ctx, np.server, log)
+			if err != nil {
+				return nil, err
+			}
+			pooledConn = pc
+			sshClient = pc.Client
 			return sshClient, nil
 		}
 		c, err := NewSSHClientContext(ctx, np.server, log)
@@ -669,6 +701,9 @@ func runSingleNode(ctx context.Context, np nodePlan, execCtx runExecContext, upd
 		})
 
 		stepLog := func(level, text string) {
+			if execCtx.redactor != nil {
+				text = execCtx.redactor.Redact(text)
+			}
 			emit(EventStepLog, StepLogPayload{
 				NodeKey: nodeKey,
 				StepID:  rawStep.ID,
@@ -698,16 +733,27 @@ func runSingleNode(ctx context.Context, np nodePlan, execCtx runExecContext, upd
 			var up *SFTPUploader
 			up, err = ensureSFTP()
 			if err == nil {
+				uploadTimeoutSec := step.UploadTimeoutSec
+				if uploadTimeoutSec <= 0 {
+					uploadTimeoutSec = DefaultUploadTimeoutSec
+				}
+				stallTimeoutSec := step.StallTimeoutSec
+				if stallTimeoutSec <= 0 {
+					stallTimeoutSec = DefaultStallTimeoutSec
+				}
+				stepCtx, stepCancel := context.WithTimeout(ctx, time.Duration(uploadTimeoutSec)*time.Second)
 				var upStats *UploadStats
-				upStats, err = up.UploadStepContext(ctx, UploadStepOptions{
-					LocalPath:    step.LocalPath,
-					BaseWorkDir:  baseWorkDir,
-					RemotePath:   step.RemotePath,
-					Exclude:      step.Exclude,
-					CleanRemote:  step.CleanRemote,
-					BackupRemote: step.BackupRemote,
-					BackupKeep:   step.BackupKeep,
-					TransferMode: step.TransferMode,
+				upStats, err = up.UploadStepContext(stepCtx, UploadStepOptions{
+					LocalPath:       step.LocalPath,
+					BaseWorkDir:     baseWorkDir,
+					RemotePath:      step.RemotePath,
+					Exclude:         step.Exclude,
+					CleanRemote:     step.CleanRemote,
+					BackupRemote:    step.BackupRemote,
+					BackupKeep:      step.BackupKeep,
+					TransferMode:    step.TransferMode,
+					StallTimeoutSec: stallTimeoutSec,
+					VerifyHash:      step.VerifyHash,
 					OnProgress: func(p UploadProgress) {
 						emit(EventStepProgress, StepProgressPayload{
 							NodeKey:     nodeKey,
@@ -721,6 +767,7 @@ func runSingleNode(ctx context.Context, np nodePlan, execCtx runExecContext, upd
 					},
 					OnLog: func(line string) { stepLog("info", line) },
 				})
+				stepCancel()
 				if upStats != nil && len(upStats.Backups) > 0 {
 					stepBackups = upStats.Backups
 				}
@@ -730,9 +777,19 @@ func runSingleNode(ctx context.Context, np nodePlan, execCtx runExecContext, upd
 			var up *SFTPUploader
 			up, err = ensureSFTP()
 			if err == nil {
-				err = up.RestoreBackupContext(ctx, step.RemotePath, step.RollbackBackupPath, func(line string) {
+				rbTimeoutSec := step.UploadTimeoutSec
+				if rbTimeoutSec <= 0 {
+					rbTimeoutSec = DefaultUploadTimeoutSec
+				}
+				stepCtx, stepCancel := context.WithTimeout(ctx, time.Duration(rbTimeoutSec)*time.Second)
+				var preBak *BackupRecord
+				preBak, err = up.RestoreBackupContext(stepCtx, step.RemotePath, step.RollbackBackupPath, func(line string) {
 					stepLog("info", line)
 				})
+				stepCancel()
+				if preBak != nil {
+					stepBackups = append(stepBackups, *preBak)
+				}
 			}
 
 		case config.StepRemoteCmd:
@@ -1099,18 +1156,27 @@ func BuildRollbackPlan(cfg *config.EnvConfig, prev *RunRecord, maxWorkers int) (
 				continue
 			}
 
-			// 提取最后一个 upload 步骤之后的启用 remote_cmd / health_check 步骤用于重启与验证
-			lastUploadIdx := -1
-			for i, st := range t.Steps {
-				if st.IsEnabled() && st.Type == config.StepUpload {
-					lastUploadIdx = i
+			// 优先选取显式声明 RollbackHook=true 的启用步骤；若未声明，则回退沿用“最后一个 upload 之后”的兼容策略
+			var postSteps []config.StepConfig
+			hasExplicitHook := false
+			for _, st := range t.Steps {
+				if st.IsEnabled() && st.RollbackHook && (st.Type == config.StepRemoteCmd || st.Type == config.StepHealthCheck) {
+					hasExplicitHook = true
+					postSteps = append(postSteps, st)
 				}
 			}
-			var postSteps []config.StepConfig
-			if lastUploadIdx >= 0 && lastUploadIdx+1 < len(t.Steps) {
-				for _, st := range t.Steps[lastUploadIdx+1:] {
-					if st.IsEnabled() && (st.Type == config.StepRemoteCmd || st.Type == config.StepHealthCheck) {
-						postSteps = append(postSteps, st)
+			if !hasExplicitHook {
+				lastUploadIdx := -1
+				for i, st := range t.Steps {
+					if st.IsEnabled() && st.Type == config.StepUpload {
+						lastUploadIdx = i
+					}
+				}
+				if lastUploadIdx >= 0 && lastUploadIdx+1 < len(t.Steps) {
+					for _, st := range t.Steps[lastUploadIdx+1:] {
+						if st.IsEnabled() && (st.Type == config.StepRemoteCmd || st.Type == config.StepHealthCheck) {
+							postSteps = append(postSteps, st)
+						}
 					}
 				}
 			}
@@ -1139,6 +1205,7 @@ func BuildRollbackPlan(cfg *config.EnvConfig, prev *RunRecord, maxWorkers int) (
 		EnvName:      cfg.Meta.Name,
 		EnvLevel:     cfg.Meta.Level,
 		EnvVars:      cfg.Variables,
+		SecretValues: config.CollectSecretValues(cfg),
 		Trigger:      "rollback",
 		Strategy:     prev.Strategy,
 		RollbackOf:   prev.ID,

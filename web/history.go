@@ -25,19 +25,6 @@ const (
 
 var runIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
-func appendCappedLogs(list []deployer.StepLogPayload, item deployer.StepLogPayload, limit int) []deployer.StepLogPayload {
-	if limit <= 0 {
-		return append(list, item)
-	}
-	if len(list) >= limit {
-		keep := limit - 1
-		copy(list, list[len(list)-keep:])
-		list[keep] = item
-		return list[:limit]
-	}
-	return append(list, item)
-}
-
 func historyDir(wsDir, envID string) string {
 	return filepath.Join(wsDir, envID, "history")
 }
@@ -55,7 +42,7 @@ type runCollector struct {
 	scope     string
 	logMu     sync.Mutex
 	rec       *deployer.RunRecord
-	logs      map[string][]deployer.StepLogPayload
+	logs      map[string]*logRingBuffer
 	truncated map[string]bool
 	done      bool
 }
@@ -68,7 +55,7 @@ func (h *historyStore) begin(envID, runID string) *runCollector {
 	c := &runCollector{
 		wsDir:     h.wsDir,
 		scope:     envID,
-		logs:      make(map[string][]deployer.StepLogPayload),
+		logs:      make(map[string]*logRingBuffer),
 		truncated: make(map[string]bool),
 	}
 	if !config.IsValidEnvID(envID) || !runIDPattern.MatchString(runID) {
@@ -96,10 +83,15 @@ func (c *runCollector) observe(ev deployer.RunEvent) {
 	case deployer.EventStepLog:
 		if p, ok := ev.Payload.(deployer.StepLogPayload); ok {
 			c.logMu.Lock()
-			if len(c.logs[p.NodeKey]) >= maxStepLogsPerNode {
+			rb := c.logs[p.NodeKey]
+			if rb == nil {
+				rb = newLogRingBuffer(maxStepLogsPerNode)
+				c.logs[p.NodeKey] = rb
+			}
+			rb.Append(p)
+			if rb.Truncated() {
 				c.truncated[p.NodeKey] = true
 			}
-			c.logs[p.NodeKey] = appendCappedLogs(c.logs[p.NodeKey], p, maxStepLogsPerNode)
 			c.logMu.Unlock()
 		}
 	}
@@ -156,8 +148,8 @@ func (c *runCollector) persist() {
 		recCopy.DurationMs = recCopy.End.Sub(recCopy.Start).Milliseconds()
 	}
 	logsCopy := make(map[string][]deployer.StepLogPayload, len(c.logs))
-	for k, v := range c.logs {
-		logsCopy[k] = append([]deployer.StepLogPayload(nil), v...)
+	for k, rb := range c.logs {
+		logsCopy[k] = rb.Slice()
 	}
 	c.done = true
 	c.logMu.Unlock()
@@ -177,16 +169,20 @@ func ArchiveRunRecord(wsDir, envID string, rec *deployer.RunRecord, logs map[str
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("创建历史归档目录失败: %w", err)
 	}
-	if data, err := json.MarshalIndent(rec, "", "  "); err == nil {
-		if err := writeHistoryFileAtomic(dir, runFilePath(wsDir, envID, rec.ID, ".json"), data); err != nil {
-			return fmt.Errorf("写入发布记录失败: %w", err)
-		}
+	data, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return fmt.Errorf("序列化发布记录失败: %w", err)
+	}
+	if err := writeHistoryFileAtomic(dir, runFilePath(wsDir, envID, rec.ID, ".json"), data); err != nil {
+		return fmt.Errorf("写入发布记录失败: %w", err)
 	}
 	if logs != nil {
-		if logData, err := json.Marshal(logs); err == nil {
-			if err := writeHistoryFileAtomic(dir, runFilePath(wsDir, envID, rec.ID, ".logs.json"), logData); err != nil {
-				return fmt.Errorf("写入节点日志归档失败: %w", err)
-			}
+		logData, err := json.Marshal(logs)
+		if err != nil {
+			return fmt.Errorf("序列化节点日志失败: %w", err)
+		}
+		if err := writeHistoryFileAtomic(dir, runFilePath(wsDir, envID, rec.ID, ".logs.json"), logData); err != nil {
+			return fmt.Errorf("写入节点日志归档失败: %w", err)
 		}
 	}
 	pruneOldHistory(dir, maxHistoryRecordsPerEnv)

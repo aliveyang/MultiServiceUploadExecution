@@ -200,6 +200,7 @@ func PreflightCheck(ctx context.Context, cfg *config.EnvConfig, plan *RunPlan) *
 					}
 				}
 
+				redactor := config.NewSecretRedactor(plan.SecretValues)
 				for _, srv := range pt.Servers {
 					srvVars := config.BuildStepVars(plan.EnvID, plan.EnvName, plan.EnvLevel, plan.EnvVars, t, &srv, plan.RunID)
 					srvTaskDir := config.RenderTemplate(t.WorkDir, srvVars)
@@ -209,7 +210,7 @@ func PreflightCheck(ctx context.Context, cfg *config.EnvConfig, plan *RunPlan) *
 						ServerName: srv.Name,
 						StepName:   st.Name,
 						StepType:   st.Type,
-						Summary:    summarizeStepPreview(st),
+						Summary:    redactor.Redact(summarizeStepPreview(st)),
 					})
 
 					if st.Type == config.StepUpload && strings.TrimSpace(st.RemotePath) != "" {

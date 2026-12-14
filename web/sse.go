@@ -46,6 +46,13 @@ func (h *SSEHub) unregister(ch chan sseMessage) {
 	close(ch)
 }
 
+// CurrentSeq 返回当前已分配的最新 SSE 事件序号（供快照接口与前端断线重连幂等对齐）
+func (h *SSEHub) CurrentSeq() uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.seq
+}
+
 // Broadcast 广播一条纯文本日志行（默认 message 事件，兼容单测与调试）
 func (h *SSEHub) Broadcast(msg string) {
 	h.send(sseMessage{data: msg})

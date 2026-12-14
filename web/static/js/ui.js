@@ -87,6 +87,9 @@ function openDrawer(title, subtitle, bodyHTML, footerHTML) {
 }
 
 function closeDrawer() {
+  if (window.EasyDeployOps && typeof window.EasyDeployOps.closeOpsLogStream === 'function') {
+    window.EasyDeployOps.closeOpsLogStream();
+  }
   document.getElementById('drawerBackdrop').hidden = true;
   const dr = document.getElementById('drawer');
   dr.hidden = true;

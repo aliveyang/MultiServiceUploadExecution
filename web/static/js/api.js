@@ -1,8 +1,15 @@
 'use strict';
 
 const API = {
+  getToken() {
+    const meta = document.querySelector('meta[name="ed-token"]');
+    return meta ? (meta.getAttribute('content') || '') : '';
+  },
+
   async req(method, url, body) {
     const opt = { method, headers: {} };
+    const token = API.getToken();
+    if (token) opt.headers['X-EasyDeploy-Token'] = token;
     if (body !== undefined) {
       opt.headers['Content-Type'] = 'application/json';
       opt.body = JSON.stringify(body);
@@ -19,6 +26,8 @@ const API = {
     if (!res.ok) {
       const err = new Error((data && data.error) || text || ('HTTP ' + res.status));
       err.status = res.status;
+      err.code = data && data.code;
+      err.data = data;
       throw err;
     }
     return data;
@@ -33,6 +42,8 @@ const API = {
   getEnv: env => API.req('GET', '/api/env' + (env ? '?env=' + encodeURIComponent(env) : '')),
   saveEnv: (cfg, env) => API.req('PUT', '/api/env' + (env ? '?env=' + encodeURIComponent(env) : ''), cfg),
   exportEnv: env => API.req('GET', '/api/env/export' + (env ? '?env=' + encodeURIComponent(env) : '')),
+  listSnapshots: env => API.req('GET', '/api/env/snapshots' + (env ? '?env=' + encodeURIComponent(env) : '')),
+  restoreSnapshot: (id, env) => API.req('POST', '/api/env/snapshots/' + encodeURIComponent(id) + '/restore' + (env ? '?env=' + encodeURIComponent(env) : ''), {}),
   importEnv: (cfg, env, mode) => {
     const qs = [];
     if (env) qs.push('env=' + encodeURIComponent(env));
@@ -123,8 +134,14 @@ function setSaveStatus(status) {
 function mergeSavedConfigInPlace(saved) {
   if (!state.config || !saved) return;
   state.config.meta = saved.meta;
+  if (saved.revision !== undefined) {
+    state.config.revision = saved.revision;
+  }
   if (saved.variables !== undefined) {
     state.config.variables = saved.variables || {};
+  }
+  if (saved.secretVarKeys !== undefined) {
+    state.config.secretVarKeys = saved.secretVarKeys || [];
   }
   if (Array.isArray(saved.servers) && Array.isArray(state.config.servers)) {
     const savedMap = new Map(saved.servers.map(s => [s.id, s]));
@@ -150,6 +167,14 @@ async function executeSerializedSave(targetEnv, seq, snapshot) {
     while (true) {
       try {
         const saved = await API.saveEnv(snap, curEnv);
+        if (saved && saved.revision !== undefined) {
+          if (state.activeEnv === curEnv && state.config) {
+            state.config.revision = saved.revision;
+          }
+          if (queuedSaveAfterFlight && queuedSaveAfterFlight.targetEnv === curEnv && queuedSaveAfterFlight.snapshot) {
+            queuedSaveAfterFlight.snapshot.revision = saved.revision;
+          }
+        }
         if (state.activeEnv === curEnv && s === autoSaveSeq && !queuedSaveAfterFlight) {
           mergeSavedConfigInPlace(saved);
           setSaveStatus('saved');
@@ -158,7 +183,9 @@ async function executeSerializedSave(targetEnv, seq, snapshot) {
       } catch (e) {
         if (state.activeEnv === curEnv && s === autoSaveSeq && !queuedSaveAfterFlight) {
           setSaveStatus('error');
-          if (e.status === 409) {
+          if (e.status === 409 && e.code === 'revision_conflict') {
+            toast('配置已在其他标签页更新（版本冲突），请刷新页面后再编辑', 'err');
+          } else if (e.status === 409) {
             toast('部署执行中，暂不允许保存配置修改', 'err');
           } else {
             toast('自动保存失败：' + e.message, 'err');

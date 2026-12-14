@@ -98,6 +98,8 @@ func (s *Server) handleUpdateEnvMeta(w http.ResponseWriter, r *http.Request) {
 		cfg.Meta.Level = strings.TrimSpace(req.Level)
 	}
 	cfg.Meta.Description = strings.TrimSpace(req.Description)
+	cfg.Revision++
+	_ = config.CreateEnvSnapshot(s.workspaceDir, id)
 	if err := config.SaveEnvConfig(p, cfg); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -224,9 +226,21 @@ func (s *Server) handleSaveEnv(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var nextRevision int64 = 1
 	if orig, err := config.LoadRawEnvConfig(p); err == nil && orig != nil {
+		if orig.Revision > 0 && incoming.Revision != orig.Revision {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":           "配置已被其他标签页或进程更新，请刷新后再保存以防覆盖",
+				"code":            "revision_conflict",
+				"currentRevision": orig.Revision,
+			})
+			return
+		}
 		config.MergePreservingSecrets(orig, &incoming)
+		nextRevision = orig.Revision + 1
 	}
+	incoming.Revision = nextRevision
+	_ = config.CreateEnvSnapshot(s.workspaceDir, envID)
 	if err := config.SaveEnvConfig(p, &incoming); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -247,6 +261,60 @@ func (s *Server) handleExportEnv(w http.ResponseWriter, r *http.Request) {
 	sanitized := config.SanitizeForExport(cfg)
 	w.Header().Set("Content-Disposition", "attachment; filename="+envID+"-export.json")
 	writeJSON(w, http.StatusOK, sanitized)
+}
+
+func (s *Server) handleListSnapshots(w http.ResponseWriter, r *http.Request) {
+	_, envID := s.resolveEnvPath(r)
+	list, err := config.ListEnvSnapshots(s.workspaceDir, envID)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"snapshots": list})
+}
+
+func (s *Server) handleRestoreSnapshot(w http.ResponseWriter, r *http.Request) {
+	p, envID := s.resolveEnvPath(r)
+	snapID := strings.TrimSpace(r.PathValue("id"))
+
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
+	if s.isDeploying.Load() {
+		writeJSONError(w, http.StatusConflict, "部署执行中，暂不允许恢复配置快照")
+		return
+	}
+	snapCfg, err := config.LoadEnvSnapshot(s.workspaceDir, envID, snapID)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	var nextRevision int64 = 1
+	if orig, err := config.LoadRawEnvConfig(p); err == nil && orig != nil {
+		// 恢复配置编排时保留当前环境的真实凭据
+		for i := range snapCfg.Servers {
+			if snapCfg.Servers[i].Password == "" {
+				snapCfg.Servers[i].Password = config.SecretMask
+			}
+			if snapCfg.Servers[i].Passphrase == "" {
+				snapCfg.Servers[i].Passphrase = config.SecretMask
+			}
+		}
+		for _, k := range snapCfg.SecretVarKeys {
+			if snapCfg.Variables[k] == "" {
+				snapCfg.Variables[k] = config.SecretMask
+			}
+		}
+		config.MergePreservingSecrets(orig, snapCfg)
+		nextRevision = orig.Revision + 1
+	}
+	snapCfg.Revision = nextRevision
+	_ = config.CreateEnvSnapshot(s.workspaceDir, envID)
+	if err := config.SaveEnvConfig(p, snapCfg); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, config.MaskConfig(snapCfg))
 }
 
 func (s *Server) handleImportEnv(w http.ResponseWriter, r *http.Request) {
@@ -278,6 +346,12 @@ func (s *Server) handleImportEnv(w http.ResponseWriter, r *http.Request) {
 		finalCfg = &incoming
 	}
 
+	if origErr == nil && orig != nil {
+		finalCfg.Revision = orig.Revision + 1
+	} else {
+		finalCfg.Revision = 1
+	}
+	_ = config.CreateEnvSnapshot(s.workspaceDir, envID)
 	if err := config.SaveEnvConfig(p, finalCfg); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -459,6 +533,8 @@ func (s *Server) handleSyncTasks(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	dstCfg.Revision++
+	_ = config.CreateEnvSnapshot(s.workspaceDir, targetEnv)
 	if err := config.SaveEnvConfig(dstPath, dstCfg); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
